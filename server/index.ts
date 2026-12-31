@@ -712,6 +712,17 @@ if (existsSync(webDist)) {
   app.get(/^\/(?!api\/).*/, (_req, res) => res.sendFile(path.join(webDist, 'index.html')));
 }
 
+// production UI: serve the built web app from dist/ (second entry point — works
+// even when the Vite dev server is unavailable). Registered AFTER all API routes.
+const DIST = path.join(ROOT, 'dist');
+if (existsSync(DIST)) {
+  app.use(express.static(DIST));
+  // SPA fallback for any non-API GET (Express 5: regex instead of '*')
+  app.get(/^\/(?!api\/).*/, (_req, res) => {
+    res.sendFile(path.join(DIST, 'index.html'));
+  });
+}
+
 // error handler
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   const message = err instanceof Error ? err.message : 'Unknown server error';
