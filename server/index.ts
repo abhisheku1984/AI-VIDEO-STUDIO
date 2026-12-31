@@ -39,6 +39,11 @@ const runner = new ExportRunner();
 
 const app = express();
 app.use(express.json({ limit: '64mb' }));
+// API responses must never be cached (project docs, lists and job states change constantly)
+app.use('/api', (_req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -777,20 +782,26 @@ app.get('/api/system/encoders', async (_req, res) => {
 
 
 // ---------- production static ----------
+// Serve the built web app (web/dist) alongside the API. Caching strategy:
+// index.html must never be cached (each build's hashed assets are pruned, so a
+// stale cached index.html would 404 its bundle and render a blank page), while
+// hashed /assets files are immutable and cacheable forever.
 const webDist = path.join(ROOT, 'web', 'dist');
 if (existsSync(webDist)) {
-  app.use(express.static(webDist));
-  app.get(/^\/(?!api\/).*/, (_req, res) => res.sendFile(path.join(webDist, 'index.html')));
-}
-
-// production UI: serve the built web app from dist/ (second entry point — works
-// even when the Vite dev server is unavailable). Registered AFTER all API routes.
-const DIST = path.join(ROOT, 'dist');
-if (existsSync(DIST)) {
-  app.use(express.static(DIST));
+  app.use(
+    express.static(webDist, {
+      index: false,
+      setHeaders: (res, filePath) => {
+        if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.set('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
+    }),
+  );
   // SPA fallback for any non-API GET (Express 5: regex instead of '*')
   app.get(/^\/(?!api\/).*/, (_req, res) => {
-    res.sendFile(path.join(DIST, 'index.html'));
+    // sendFile applies its own cache headers — pass no-store through its options
+    res.sendFile(path.join(webDist, 'index.html'), { headers: { 'Cache-Control': 'no-store' } });
   });
 }
 
