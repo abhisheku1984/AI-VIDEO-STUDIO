@@ -256,6 +256,20 @@ app.put('/api/projects/:id/doc', (req, res) => {
   }
 });
 
+// POST alias so the browser can flush a save via navigator.sendBeacon on tab close
+app.post('/api/projects/:id/doc', (req, res) => {
+  const doc = req.body as ProjectDocument;
+  if (!doc || doc.id !== req.params.id) {
+    return res.status(400).json({ error: 'Document id mismatch' });
+  }
+  try {
+    saveDoc(doc);
+    res.json({ ok: true, updatedAt: doc.updatedAt });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Save failed' });
+  }
+});
+
 app.delete('/api/projects/:id', (req, res) => {
   try {
     store.deleteProject(req.params.id);

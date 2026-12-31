@@ -60,9 +60,28 @@ export default function App() {
     };
   }, []);
 
-  // first-run: create/open a project automatically? Show open dialog.
+  // first-run: boot straight into a working editor — open the most recent project,
+  // or create one if none exists. Only an unreachable API falls back to the dialog.
   useEffect(() => {
-    if (!editor.doc) setDialog('projects-open');
+    void (async () => {
+      try {
+        const rows = await api.listProjects();
+        if (rows.length > 0) {
+          const latest = [...rows].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+          const doc = (await api.getProject(latest.id)) as ProjectDocument;
+          editor.loadDoc(doc);
+          editor.toast('info', `Opened "${doc.name}" — press ? for all shortcuts`);
+        } else {
+          const created = (await api.createProject({ name: 'Untitled project' })) as { id: string };
+          const doc = (await api.getProject(created.id)) as ProjectDocument;
+          editor.loadDoc(doc);
+          editor.toast('info', 'New project ready — import media, then drag it to the timeline');
+        }
+      } catch {
+        setDialog('projects-open');
+      }
+    })();
+    // run once on mount
   }, []);
 
   const openDoc = useCallback((doc: ProjectDocument) => {
@@ -70,20 +89,39 @@ export default function App() {
     editor.toast('success', `Opened "${doc.name}"`);
   }, [editor]);
 
-  // autosave every 30s when dirty
+  // debounced autosave: 1.5s after every change (plus a 30s safety net),
+  // and a synchronous best-effort save via sendBeacon when the tab closes
   useEffect(() => {
-    const id = setInterval(async () => {
+    if (!editor.doc || !editor.dirty) return;
+    const id = setTimeout(async () => {
       if (editor.autosaveEnabled && editor.doc && editor.dirty) {
         try {
           await api.saveProjectDoc(editor.doc.id, editor.doc);
           editor.markSaved();
         } catch {
-          // network hiccup; retry next cycle
+          // network hiccup; the next change re-arms the timer
         }
       }
-    }, 30_000);
-    return () => clearInterval(id);
+    }, 1500);
+    return () => clearTimeout(id);
+  }, [editor.doc, editor.dirty, editor]);
+
+  useEffect(() => {
+    const flush = () => {
+      if (!editor.doc || !editor.dirty || !editor.autosaveEnabled) return;
+      const payload = JSON.stringify(editor.doc);
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(`/api/projects/${editor.doc.id}/doc`, new Blob([payload], { type: 'application/json' }));
+        editor.markSaved();
+      }
+    };
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      flush();
+    };
   }, [editor]);
+
 
   // global keyboard shortcuts
   useEffect(() => {

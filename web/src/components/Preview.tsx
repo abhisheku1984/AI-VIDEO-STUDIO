@@ -80,6 +80,9 @@ export default function Preview() {
     return () => cancelAnimationFrame(rafRef.current);
   }, [editor.playing, doc]);
 
+  // direct-manipulation drag state (hook MUST be above the !doc early return)
+  const stageDrag = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+
   if (!doc) {
     return (
       <div ref={containerRef} className="flex-1 flex items-center justify-center text-slate-500 text-sm bg-[#080a10]">
@@ -107,7 +110,6 @@ export default function Preview() {
   const selectedActive =
     selectedClip && selectedClip.type !== 'audio' && t >= selectedClip.start - 1e-4 && t < clipEnd(selectedClip) - 1e-4;
   const selectedHasPosKf = Boolean(selectedClip?.keyframes?.some((k) => k.x !== undefined || k.y !== undefined));
-  const stageDrag = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 
   return (
     <div className="flex-1 flex flex-col bg-[#080a10] min-h-0">
