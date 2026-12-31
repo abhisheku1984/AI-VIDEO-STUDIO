@@ -3,13 +3,14 @@
  * Every button performs a real action.
  */
 import React, { useRef } from 'react';
-import { Download, FilePlus2, FolderOpen, Info, Redo2, Save, Settings, Sparkles, Undo2, Upload, Wrench } from 'lucide-react';
+import { Download, FilePlus2, FolderOpen, House, Info, Redo2, Save, Settings, Sparkles, Undo2, Upload, Wrench } from 'lucide-react';
 import { useEditor } from '../store';
 import { api } from '../api';
 
 export default function Toolbar({
-  onNewProject, onOpenProjects, onExport, onOpenAi, onOpenSettings, onOpenAbout, onOpenSubtitles, onOpenTools,
+  onNewProject, onOpenProjects, onExport, onOpenAi, onOpenSettings, onOpenAbout, onOpenSubtitles, onOpenTools, onHome,
 }: {
+  onHome: () => void;
   onNewProject: () => void;
   onOpenProjects: () => void;
   onExport: () => void;
@@ -59,12 +60,31 @@ export default function Toolbar({
         </div>
       </div>
 
+      <button className="btn-ghost" onClick={onHome} title="Back to start screen (home)">
+        <House size={14} />
+      </button>
       <button className="btn-ghost" onClick={onNewProject} title="New project">
         <FilePlus2 size={14} /> New
       </button>
       <button className="btn-ghost" onClick={onOpenProjects} title="Open project">
         <FolderOpen size={14} /> Open
       </button>
+      {doc && (
+        <input
+          key={doc.name}
+          className="bg-transparent border border-transparent hover:border-[#2a3244] focus:border-indigo-500 rounded px-2 py-1 text-[12px] text-slate-200 w-44 outline-none transition-colors"
+          defaultValue={doc.name}
+          title="Project name — click to rename"
+          onBlur={(e) => {
+            const v = e.target.value.trim();
+            if (v && v !== doc.name) {
+              editor.commit((d) => { d.name = v; });
+              editor.toast('success', `Renamed to "${v}"`);
+            }
+          }}
+          onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
+        />
+      )}
       <button className="btn-ghost" onClick={() => void save()} disabled={!doc} title="Save (Ctrl+S)">
         <Save size={14} /> Save
       </button>

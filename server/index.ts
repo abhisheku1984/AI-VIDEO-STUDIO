@@ -19,7 +19,7 @@ import { parseAssistantMessage } from './assistant.js';
 import { analyzeForShorts, detectSceneCuts } from './shorts.js';
 import { getPreset, EXPORT_PRESETS } from '../src/core/presets.js';
 import { parseSubtitles, toSrt, toVtt } from '../src/core/subtitles.js';
-import { createDocument, makeId, type MediaAsset, type ProjectDocument } from '../src/core/timeline.js';
+import { addClip, createDocument, makeId, updateClipProps, type MediaAsset, type ProjectDocument } from '../src/core/timeline.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(__dirname, '..');
@@ -229,6 +229,63 @@ app.post('/api/projects', (req, res) => {
   });
   saveDoc(doc);
   res.json(doc);
+});
+
+// Sample project: generates real media locally with FFmpeg, imports it through the
+// same probe/thumbnail/waveform pipeline as uploads, and builds a small edit so a
+// first-time user can immediately play, edit and export something real.
+async function importGeneratedFile(fileName: string, abs: string): Promise<MediaAsset> {
+  const assetId = makeId('a');
+  const probe = await probeMedia(abs, fileName);
+  const asset: MediaAsset = {
+    id: assetId,
+    kind: probe.kind,
+    fileName,
+    storedPath: path.relative(ROOT, abs),
+    mimeType: probe.mimeType,
+    sizeBytes: statSync(abs).size,
+    duration: probe.duration,
+    width: probe.width,
+    height: probe.height,
+    fps: probe.fps,
+    videoCodec: probe.videoCodec,
+    audioCodec: probe.audioCodec,
+    hasAudio: probe.hasAudio,
+  };
+  await generateThumbnail(abs, path.join(CACHE_DIR, 'thumbs', `${assetId}.jpg`), probe.kind, probe.duration);
+  if (probe.hasAudio && probe.duration) {
+    await generateWaveform(abs, path.join(CACHE_DIR, 'waves', `${assetId}.json`), probe.duration);
+  }
+  return asset;
+}
+
+app.post('/api/sample-project', async (_req, res) => {
+  try {
+    const stamp = Date.now();
+    const genA = path.join(MEDIA_DIR, `sample-fractal-${stamp}.mp4`);
+    const genB = path.join(MEDIA_DIR, `sample-cells-${stamp}.mp4`);
+    await run(FFMPEG_PATH, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'mandelbrot=s=960x540:rate=24:end_scale=0.002', '-f', 'lavfi', '-i', 'sine=frequency=523:duration=6', '-t', '6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', genA], 90_000);
+    await run(FFMPEG_PATH, ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'life=s=1280x720:rate=24:mold=10:life_color=#38bdf8:death_color=#1e293b', '-f', 'lavfi', '-i', 'sine=frequency=392:duration=6', '-t', '6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', genB], 90_000);
+    const assetA = await importGeneratedFile('sample-fractal.mp4', genA);
+    const assetB = await importGeneratedFile('sample-cells.mp4', genB);
+
+    const doc = createDocument('Sample — Learning Hub Demo', { width: 1280, height: 720, fps: 30 });
+    doc.assets.push(assetA, assetB);
+    const videoTrack = doc.tracks.find((t) => t.kind === 'video')!;
+    const textTrack = doc.tracks.find((t) => t.kind === 'text')!;
+    const c1 = addClip(doc, { trackId: videoTrack.id, assetId: assetA.id, type: 'video', start: 0, duration: 3 });
+    updateClipProps(doc, c1.id, { fadeIn: 0.6 });
+    const c2 = addClip(doc, { trackId: videoTrack.id, assetId: assetB.id, type: 'video', start: 3, duration: 3 });
+    updateClipProps(doc, c2.id, { fadeOut: 0.8, filters: { saturation: 1.25, contrast: 1.1 } });
+    const title = addClip(doc, { trackId: textTrack.id, type: 'text', text: 'THE LEARNING HUB', start: 0.4, duration: 2.2 });
+    updateClipProps(doc, title.id, { textStyle: { fontSize: 88, color: '#ffffff', bold: true, align: 'center' }, fadeIn: 0.3, fadeOut: 0.3 });
+    const sub = addClip(doc, { trackId: textTrack.id, type: 'text', text: 'Edit · Create · Learn', start: 2.6, duration: 2.4 });
+    updateClipProps(doc, sub.id, { textStyle: { fontSize: 44, color: '#fbbf24', align: 'center' }, fadeIn: 0.3, fadeOut: 0.4 });
+    saveDoc(doc);
+    res.json(doc);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Sample project failed' });
+  }
 });
 
 app.get('/api/projects', (_req, res) => {

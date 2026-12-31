@@ -16,14 +16,17 @@ npm run dev        # API on :8787 + web UI on :5173 (proxied)
 npm test           # 80 tests: unit + integration (real FFmpeg + mock AI providers)
 ```
 
-Open http://localhost:5173. Create a project, import media, edit on the timeline, then **Export**
-(H.264/AAC MP4, WebM VP9, MP3, WAV, GIF presets for YouTube / Shorts / Instagram / LinkedIn /
-Facebook — with letterbox or centre-crop aspect re-targeting).
+Open http://localhost:5173 — you land on the **start screen**: pick a platform format (YouTube /
+Shorts / Square / LinkedIn), load the **one-click demo project** (two real clips + styled titles,
+all generated locally with FFmpeg), or continue a recent project. Then edit on the timeline and
+**Export** (H.264/AAC MP4, WebM VP9, MP3, WAV, GIF presets — letterbox or centre-crop
+re-targeting).
 
 ## What works today (all verified by tests)
 
 | Area | Features |
 |---|---|
+| Product shell | Start screen (format cards, one-click demo project, recent projects), editable project name, honest tabbed library (Media / Video / Audio / Images / **Text styles** / **Brand kit**), animated dialogs, center play overlay, live watermark preview |
 | Import | Video/audio/image via ffprobe; metadata; thumbnail + waveform caches; corrupted files rejected; missing-file detection + relink; 540p proxy generation |
 | Timeline | Multi video/audio/text tracks; **drag media from library onto tracks**; drag-move; speed-aware trim/split/ripple; duplicate; **right-click context menu (split/speed/fades/keyframe/silence)**; **Ctrl-click multi-select**; snap toggle; zoom-to-fit; **auto-scroll during playback**; playhead scrub on lanes; resizable panel; waveforms; thumbnails |
 | Clip engine | Speed 0.25–4× (slow-mo/fast-mo, source-bounded), keyframed position + volume, colour grading (brightness/contrast/saturation/temperature), blur/sharpen/vignette/grain, audio FX (noise reduction, 3-band EQ, compressor, limiter, reverb) |

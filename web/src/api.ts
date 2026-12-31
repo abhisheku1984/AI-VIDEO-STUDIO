@@ -116,6 +116,7 @@ export const api = {
   listProjects: () => request<ProjectRowDTO[]>('/api/projects'),
   createProject: (body: { name: string; width?: number; height?: number; fps?: number }) =>
     request('/api/projects', { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } }),
+  createSampleProject: () => request('/api/sample-project', { method: 'POST' }),
   getProject: (id: string) => request('/api/projects/' + id),
   saveProjectDoc: (id: string, doc: unknown) =>
     request<{ ok: boolean }>(`/api/projects/${id}/doc`, { method: 'PUT', body: JSON.stringify(doc), headers: { 'Content-Type': 'application/json' } }),

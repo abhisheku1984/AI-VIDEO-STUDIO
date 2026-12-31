@@ -227,6 +227,25 @@ class EditorStore {
     });
   }
 
+  /** Add a text clip with preset styling + fades in one undo step (text library cards). */
+  addTextPreset(text: string, start: number, patch: Parameters<typeof updateClipProps>[2], presetId?: string) {
+    this.commit((doc) => {
+      const track = doc.tracks.find((t) => t.kind === 'text')?.id ?? createTrack(doc, 'text').id;
+      const clip = coreAddClip(doc, { trackId: track, type: 'text', text, start, duration: 4 });
+      updateClipProps(doc, clip.id, patch);
+      if (patch.textStyle?.fontSize && patch.textStyle.fontSize > 40) {
+        const c = doc.clips.find((c) => c.id === clip.id);
+        if (c) { c.duration = Math.max(2.5, Math.min(4, 2 + text.length * 0.06)); }
+      }
+    }, presetId);
+  }
+
+  setWatermark(w: ProjectDocument['watermark']) {
+    this.commit((doc) => {
+      doc.watermark = w;
+    }, 'watermark');
+  }
+
   addSubtitleTrack(cues: CueDTO[], trackName: string) {
     this.commit((doc) => {
       const track = createTrack(doc, 'text', trackName);

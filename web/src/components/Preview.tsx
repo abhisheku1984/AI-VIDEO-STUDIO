@@ -147,6 +147,44 @@ export default function Preview() {
             <ClipLayer key={clip.id} clip={clip} t={t} doc={doc} stageW={stageW} stageH={stageH} heightFactor={heightFactor} playing={editor.playing} />
           ))}
 
+          {/* center play overlay while paused */}
+          {!editor.playing && (
+            <button
+              className="absolute inset-0 flex items-center justify-center group/play pointer-events-auto"
+              title="Play (Space)"
+              onClick={() => editor.setPlaying(true)}
+            >
+              <span className="w-16 h-16 rounded-full bg-black/55 backdrop-blur-sm border border-white/25 flex items-center justify-center text-white/95 shadow-xl transition-transform group-hover/play:scale-110">
+                <Play size={30} className="ml-1" fill="currentColor" />
+              </span>
+            </button>
+          )}
+
+          {/* live brand watermark (rendered into every export as well) */}
+          {doc.watermark?.assetId && (() => {
+            const wa = doc.assets.find((a) => a.id === doc.watermark!.assetId);
+            if (!wa) return null;
+            const pad = Math.round(stageW * 0.028);
+            const w = stageW * doc.watermark.scale;
+            const pos = doc.watermark.position === 'tl'
+              ? { left: pad, top: pad }
+              : doc.watermark.position === 'tr'
+                ? { right: pad, top: pad }
+                : doc.watermark.position === 'bl'
+                  ? { left: pad, bottom: pad }
+                  : { right: pad, bottom: pad };
+            return (
+              <img
+                src={`/api/media/${wa.id}/file`}
+                alt=""
+                className="absolute pointer-events-none"
+                draggable={false}
+                style={{ width: w, opacity: doc.watermark.opacity, ...pos }}
+                onError={(e) => ((e.target as HTMLImageElement).style.display = 'none')}
+              />
+            );
+          })()}
+
           {/* selection outline over the selected active media clip */}
           {selectedActive && !selectedHasPosKf && selectedClip!.type !== 'text' && (() => {
             const asset = selectedClip!.assetId ? doc.assets.find((a) => a.id === selectedClip!.assetId) : null;

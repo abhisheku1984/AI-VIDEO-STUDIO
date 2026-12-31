@@ -4,13 +4,13 @@
  */
 import React, { useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, AudioLines, Camera, FileVideo, Image as ImageIcon, Link2, Plus, Sparkles, Type, Upload, Wand2, Palette, Shapes, LayoutTemplate, Layers,
+  AlertTriangle, AudioLines, FileVideo, Image as ImageIcon, Link2, Plus, Type, Upload, Palette, Layers,
 } from 'lucide-react';
 import { useEditor } from '../store';
 import { api, type AssetDTO } from '../api';
-import type { MediaAsset } from '../../../src/core/timeline';
+import type { ClipPropsPatch, MediaAsset, ProjectDocument } from '../../../src/core/timeline';
 
-type TabId = 'media' | 'video' | 'audio' | 'images' | 'text' | 'transitions' | 'effects' | 'stickers' | 'templates' | 'ai' | 'brand';
+type TabId = 'media' | 'video' | 'audio' | 'images' | 'text' | 'brand';
 
 const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: 'media', label: 'Media', icon: <Layers size={14} /> },
@@ -18,15 +18,10 @@ const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: 'audio', label: 'Audio', icon: <AudioLines size={14} /> },
   { id: 'images', label: 'Images', icon: <ImageIcon size={14} /> },
   { id: 'text', label: 'Text', icon: <Type size={14} /> },
-  { id: 'transitions', label: 'Transitions', icon: <Wand2 size={14} /> },
-  { id: 'effects', label: 'Effects', icon: <Sparkles size={14} /> },
-  { id: 'stickers', label: 'Stickers', icon: <Shapes size={14} /> },
-  { id: 'templates', label: 'Templates', icon: <LayoutTemplate size={14} /> },
-  { id: 'ai', label: 'AI tools', icon: <Sparkles size={14} /> },
-  { id: 'brand', label: 'Brand kit', icon: <Palette size={14} /> },
+  { id: 'brand', label: 'Brand', icon: <Palette size={14} /> },
 ];
 
-export default function MediaLibrary({ onOpenAi }: { onOpenAi: () => void }) {
+export default function MediaLibrary() {
   const editor = useEditor();
   const [tab, setTab] = useState<TabId>('media');
   const fileRef = useRef<HTMLInputElement>(null);
@@ -67,10 +62,7 @@ export default function MediaLibrary({ onOpenAi }: { onOpenAi: () => void }) {
         {TABS.map((t) => (
           <button
             key={t.id}
-            onClick={() => {
-              setTab(t.id);
-              if (t.id === 'ai') onOpenAi();
-            }}
+            onClick={() => setTab(t.id)}
             className={`flex flex-col items-center gap-0.5 py-1.5 rounded text-[9.5px] leading-tight ${
               tab === t.id ? 'bg-indigo-600/25 text-indigo-300' : 'text-slate-400 hover:bg-slate-700/40'
             }`}
@@ -100,47 +92,102 @@ export default function MediaLibrary({ onOpenAi }: { onOpenAi: () => void }) {
         )}
 
         {tab === 'text' && doc && (
-          <div className="space-y-1.5">
-            <div className="text-[10px] text-slate-500 mb-1">Adds a text clip at the playhead</div>
-            <button className="btn-ghost w-full justify-start" onClick={() => editor.addTextClip('Your title here', editor.currentTime)}>
-              <Type size={13} /> Title
-            </button>
-            <button className="btn-ghost w-full justify-start" onClick={() => editor.addTextClip('Lower third text', editor.currentTime)}>
-              <Type size={13} /> Lower third
-            </button>
-            <button className="btn-ghost w-full justify-start" onClick={() => editor.addTextClip('Caption', editor.currentTime)}>
-              <Type size={13} /> Caption
-            </button>
+          <div className="space-y-2">
+            <div className="text-[10px] text-slate-500">Click a style — it becomes a real text clip at the playhead (restyle it in the Inspector).</div>
+            {TEXT_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                className="card-lift w-full rounded-lg border border-[#232c3d] bg-[#0b0e14] px-3 py-4 text-center hover:border-indigo-500/60"
+                onClick={() => {
+                  editor.addTextPreset(preset.sample, editor.currentTime, preset.patch, `text:${preset.id}`);
+                  editor.toast('success', `${preset.label} added at playhead`);
+                }}
+              >
+                <div
+                  className={`truncate ${preset.previewClass}`}
+                  style={{ fontSize: Math.min(22, preset.previewSize), color: preset.patch.textStyle?.color, backgroundColor: preset.patch.textStyle?.backgroundColor === '#000000' ? 'rgba(0,0,0,0.65)' : undefined }}
+                >
+                  {preset.sample}
+                </div>
+                <div className="text-[10px] text-slate-500 mt-1.5">{preset.label}</div>
+              </button>
+            ))}
           </div>
         )}
 
-        {tab === 'transitions' && (
-          <div className="text-[11px] text-slate-400 space-y-2 p-1">
-            <div className="font-medium text-slate-300 text-xs">Transitions — Milestone 2</div>
-            <p>Planned: fade, cross dissolve, wipe, slide, zoom, push, spin, blur.</p>
-            <p className="text-slate-500">Already available now: per-clip <span className="text-emerald-300">fade in / fade out</span> (video and audio) — set them in the Inspector.</p>
+        {tab === 'brand' && doc && <BrandPanel />}
+
+        {tab !== 'media' && tab !== 'text' && tab !== 'brand' && (
+          <div className="text-[11px] text-slate-500 p-1">
+            Showing only imported {tab} files. Import more from the Media tab.
           </div>
         )}
-        {tab === 'effects' && (
-          <div className="text-[11px] text-slate-400 space-y-2 p-1">
-            <div className="font-medium text-slate-300 text-xs">Effects — Milestone 2</div>
-            <p>Planned: gaussian blur, sharpen, glow, vignette, film grain, chromatic aberration, colour filters.</p>
-            <p className="text-slate-500">Already available now: opacity, scale, rotation, position, volume, fades, track compositing.</p>
-          </div>
-        )}
-        {tab === 'stickers' && <ComingNote milestone="2" what="Stickers and shapes" />}
-        {tab === 'templates' && <ComingNote milestone="5" what="Templates" />}
-        {tab === 'brand' && <ComingNote milestone="5" what="Brand kit (logos, watermarks, colours, fonts)" />}
       </div>
     </div>
   );
 }
 
-function ComingNote({ milestone, what }: { milestone: string; what: string }) {
+const TEXT_PRESETS: {
+  id: string; label: string; sample: string; previewSize: number; previewClass: string;
+  patch: ClipPropsPatch;
+}[] = [
+  { id: 'headline', label: 'Headline', sample: 'BIG HEADLINE', previewSize: 22, previewClass: 'font-black tracking-tight', patch: { textStyle: { fontSize: 72, color: '#ffffff', bold: true, align: 'center' }, fadeIn: 0.25, fadeOut: 0.25 } },
+  { id: 'sub', label: 'Subtitle', sample: 'Subtitle line', previewSize: 18, previewClass: 'font-medium', patch: { textStyle: { fontSize: 48, color: '#e2e8f0', align: 'center' }, fadeIn: 0.25, fadeOut: 0.25 } },
+  { id: 'lower', label: 'Lower third', sample: 'Name — Role', previewSize: 16, previewClass: 'font-semibold', patch: { textStyle: { fontSize: 36, color: '#ffffff', backgroundColor: '#000000', align: 'left' }, transform: { y: 0.3 }, fadeIn: 0.2, fadeOut: 0.2 } },
+  { id: 'caption', label: 'Caption bar', sample: 'Caption text here', previewSize: 15, previewClass: 'font-medium', patch: { textStyle: { fontSize: 32, color: '#ffffff', backgroundColor: '#000000', align: 'center' }, transform: { y: 0.36 }, fadeIn: 0.15, fadeOut: 0.15 } },
+  { id: 'quote', label: 'Quote', sample: '"A famous quote"', previewSize: 18, previewClass: 'font-serif italic', patch: { textStyle: { fontSize: 54, color: '#fbbf24', align: 'center' }, fadeIn: 0.3, fadeOut: 0.3 } },
+  { id: 'pop', label: 'Pop', sample: 'POP!', previewSize: 22, previewClass: 'font-black', patch: { textStyle: { fontSize: 96, color: '#34d399', bold: true }, transform: { scale: 1.15 }, fadeIn: 0.1, fadeOut: 0.1 } },
+];
+
+/** Brand kit tab: live watermark configuration (preview + every export). */
+function BrandPanel() {
+  const editor = useEditor();
+  const doc = editor.doc;
+  if (!doc) return null;
+  const images = doc.assets.filter((a) => a.kind === 'image' && !a.missing);
+  const wm = doc.watermark;
+  const set = (patch: Partial<NonNullable<ProjectDocument['watermark']>>) => {
+    editor.setWatermark({ assetId: wm?.assetId ?? '', position: wm?.position ?? 'br', opacity: wm?.opacity ?? 0.8, scale: wm?.scale ?? 0.18, ...patch });
+  };
   return (
-    <div className="text-[11px] text-slate-400 space-y-2 p-1">
-      <div className="font-medium text-slate-300 text-xs">{what} — Milestone {milestone}</div>
-      <p className="text-slate-500">Not implemented yet. This panel will activate in Milestone {milestone}; the button is intentionally not a placeholder that does nothing.</p>
+    <div className="space-y-3 text-[11px]">
+      <div className="text-[10px] text-slate-500">Pick a logo image — it shows in the preview and is rendered into every export. The original media is never modified.</div>
+      {images.length === 0 ? (
+        <div className="text-slate-500 border border-dashed border-[#2a3244] rounded p-3">No images yet. Import a logo (Media tab) first.</div>
+      ) : (
+        <>
+          <label className="block">
+            <span className="text-slate-400">Logo</span>
+            <select className="mt-1 w-full bg-[#131926] border border-[#2a3244] rounded px-2 py-1.5 text-slate-200" value={wm?.assetId ?? ''} onChange={(e) => set({ assetId: e.target.value })}>
+              <option value="">— none —</option>
+              {images.map((a) => <option key={a.id} value={a.id}>{a.fileName}</option>)}
+            </select>
+          </label>
+          <div>
+            <span className="text-slate-400">Corner</span>
+            <div className="grid grid-cols-4 gap-1 mt-1">
+              {(['tl', 'tr', 'bl', 'br'] as const).map((c) => (
+                <button key={c} className={`py-1 rounded border ${wm?.position === c ? 'border-indigo-500 bg-indigo-600/25 text-indigo-200' : 'border-[#2a3244] text-slate-400 hover:bg-slate-700/40'}`} onClick={() => set({ position: c })}>
+                  {c.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </div>
+          <label className="block">
+            <span className="text-slate-400">Opacity {Math.round((wm?.opacity ?? 0.8) * 100)}%</span>
+            <input type="range" min={0.1} max={1} step={0.05} value={wm?.opacity ?? 0.8} className="w-full accent-indigo-500" onChange={(e) => set({ opacity: Number(e.target.value) })} />
+          </label>
+          <label className="block">
+            <span className="text-slate-400">Size {Math.round((wm?.scale ?? 0.18) * 100)}% of frame width</span>
+            <input type="range" min={0.05} max={0.4} step={0.01} value={wm?.scale ?? 0.18} className="w-full accent-indigo-500" onChange={(e) => set({ scale: Number(e.target.value) })} />
+          </label>
+          {wm?.assetId && (
+            <div className="rounded bg-[#0b0e14] border border-[#232c3d] h-16 relative overflow-hidden">
+              <img src={`/api/media/${wm.assetId}/thumb`} alt="" className="h-full w-full object-contain opacity-80" onError={(e) => ((e.target as HTMLImageElement).style.display = 'none')} />
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

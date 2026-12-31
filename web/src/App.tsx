@@ -15,6 +15,7 @@ import { SettingsDialog, AboutDialog } from './components/SettingsDialog';
 import AIDialog from './components/AIDialog';
 import SubtitlesDialog from './components/SubtitlesDialog';
 import ToolsDialog from './components/ToolsDialog';
+import StartScreen from './components/StartScreen';
 import { Modal } from './components/ExportDialog';
 import { useEditor } from './store';
 import { api } from './api';
@@ -60,33 +61,12 @@ export default function App() {
     };
   }, []);
 
-  // first-run: boot straight into a working editor — open the most recent project,
-  // or create one if none exists. Only an unreachable API falls back to the dialog.
-  useEffect(() => {
-    void (async () => {
-      try {
-        const rows = await api.listProjects();
-        if (rows.length > 0) {
-          const latest = [...rows].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
-          const doc = (await api.getProject(latest.id)) as ProjectDocument;
-          editor.loadDoc(doc);
-          editor.toast('info', `Opened "${doc.name}" — press ? for all shortcuts`);
-        } else {
-          const created = (await api.createProject({ name: 'Untitled project' })) as { id: string };
-          const doc = (await api.getProject(created.id)) as ProjectDocument;
-          editor.loadDoc(doc);
-          editor.toast('info', 'New project ready — import media, then drag it to the timeline');
-        }
-      } catch {
-        setDialog('projects-open');
-      }
-    })();
-    // run once on mount
-  }, []);
 
+  const [home, setHome] = useState(true);
   const openDoc = useCallback((doc: ProjectDocument) => {
     editor.loadDoc(doc);
-    editor.toast('success', `Opened "${doc.name}"`);
+    setHome(false);
+    editor.toast('success', `Opened "${doc.name}" — press ? for all shortcuts`);
   }, [editor]);
 
   // debounced autosave: 1.5s after every change (plus a 30s safety net),
@@ -192,7 +172,9 @@ export default function App() {
 
   return (
     <div className="h-full flex flex-col">
+      {!home && (
       <Toolbar
+        onHome={() => setHome(true)}
         onNewProject={() => setDialog('projects-new')}
         onOpenProjects={() => setDialog('projects-open')}
         onExport={() => setDialog('export')}
@@ -205,7 +187,11 @@ export default function App() {
           setDialog('tools');
         }}
       />
+      )}
 
+      {home && <StartScreen onOpenDoc={openDoc} onEnterEditor={() => setHome(false)} />}
+
+      {!home && (<>
       {missingAssets.length > 0 && (
         <div className="bg-red-950/60 border-b border-red-900 text-[11px] text-red-300 px-3 py-1.5 flex items-center gap-2">
           ⚠ {missingAssets.length} media file(s) missing on disk: {missingAssets.map((a) => a.fileName).join(', ')}. Use Relink in the Media Library.
@@ -213,7 +199,7 @@ export default function App() {
       )}
 
       <div className="flex-1 flex min-h-0">
-        <MediaLibrary onOpenAi={() => setDialog('ai')} />
+        <MediaLibrary />
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
           <div className="flex-1 flex min-h-0">
             <Preview />
@@ -231,6 +217,8 @@ export default function App() {
           </div>
         </div>
       </div>
+
+      </>)}
 
       {/* toasts */}
       <div className="fixed bottom-3 right-3 z-[60] space-y-1.5 w-80">
