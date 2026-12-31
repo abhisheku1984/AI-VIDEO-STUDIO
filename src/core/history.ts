@@ -25,6 +25,11 @@ export class History<T> {
     return next;
   }
 
+  /** Replace the current state WITHOUT pushing history (undo coalescing for bursts). */
+  replace(state: T): void {
+    this.current = state;
+  }
+
   undo(): T | null {
     const prev = this.past.pop();
     if (prev === undefined) return null;

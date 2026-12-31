@@ -102,23 +102,70 @@ export default function Preview() {
 
   const heightFactor = stageH / doc.height;
 
+  // direct manipulation: drag the selected (active) clip in the preview to reposition it
+  const selectedClip = editor.selectedClip();
+  const selectedActive =
+    selectedClip && selectedClip.type !== 'audio' && t >= selectedClip.start - 1e-4 && t < clipEnd(selectedClip) - 1e-4;
+  const selectedHasPosKf = Boolean(selectedClip?.keyframes?.some((k) => k.x !== undefined || k.y !== undefined));
+  const stageDrag = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+
   return (
     <div className="flex-1 flex flex-col bg-[#080a10] min-h-0">
       <div ref={containerRef} className="flex-1 min-h-0 flex items-center justify-center overflow-auto p-4">
         <div
           className="relative bg-black shadow-[0_0_40px_rgba(0,0,0,0.6)]"
-          style={{ width: stageW, height: stageH }}
+          style={{ width: stageW, height: stageH, cursor: selectedActive && !selectedHasPosKf ? 'move' : undefined }}
           onDoubleClick={() => {
             const el = containerRef.current;
             if (!el) return;
             if (document.fullscreenElement) void document.exitFullscreen();
             else void el.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => undefined);
           }}
+          onPointerDown={(e) => {
+            if (!selectedActive || selectedHasPosKf || e.button !== 0 || !selectedClip) return;
+            stageDrag.current = { startX: e.clientX, startY: e.clientY, origX: selectedClip.transform.x, origY: selectedClip.transform.y };
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            const d = stageDrag.current;
+            if (!d || !selectedClip) return;
+            const nx = Math.max(-1.5, Math.min(1.5, d.origX + (e.clientX - d.startX) / stageW));
+            const ny = Math.max(-1.5, Math.min(1.5, d.origY + (e.clientY - d.startY) / stageH));
+            editor.updateSelectedProps({ transform: { x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) } }, `previewdrag:${selectedClip.id}`);
+          }}
+          onPointerUp={() => {
+            stageDrag.current = null;
+          }}
+          onPointerCancel={() => {
+            stageDrag.current = null;
+          }}
         >
           {/* composited media clips */}
           {active.map((clip) => (
             <ClipLayer key={clip.id} clip={clip} t={t} doc={doc} stageW={stageW} stageH={stageH} heightFactor={heightFactor} playing={editor.playing} />
           ))}
+
+          {/* selection outline over the selected active media clip */}
+          {selectedActive && !selectedHasPosKf && selectedClip!.type !== 'text' && (() => {
+            const asset = selectedClip!.assetId ? doc.assets.find((a) => a.id === selectedClip!.assetId) : null;
+            if (!asset?.width || !asset?.height) return null;
+            const ratio = Math.min(stageW / asset.width, stageH / asset.height);
+            const w = asset.width * ratio;
+            const h = asset.height * ratio;
+            const xf = selectedClip!.transform;
+            return (
+              <div
+                className="absolute border border-dashed border-indigo-400/90 pointer-events-none"
+                style={{
+                  width: w * xf.scale,
+                  height: h * xf.scale,
+                  left: `${50 + xf.x * 100}%`,
+                  top: `${50 + xf.y * 100}%`,
+                  transform: 'translate(-50%, -50%)',
+                }}
+              />
+            );
+          })()}
 
           {showSafe && (
             <>

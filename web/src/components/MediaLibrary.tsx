@@ -153,7 +153,15 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
   const kindIcon = asset.kind === 'video' ? <FileVideo size={12} /> : asset.kind === 'audio' ? <AudioLines size={12} /> : <ImageIcon size={12} />;
 
   return (
-    <div className="rounded border border-[#232c3d] bg-[#131926] overflow-hidden">
+    <div
+      className={`rounded border border-[#232c3d] bg-[#131926] overflow-hidden ${asset.missing ? '' : 'cursor-grab active:cursor-grabbing'}`}
+      draggable={!asset.missing}
+      onDragStart={(e) => {
+        e.dataTransfer.setData('application/x-studio-asset', JSON.stringify(asset));
+        e.dataTransfer.effectAllowed = 'copy';
+      }}
+      title={asset.missing ? 'File missing — relink it' : 'Drag onto a timeline track, or press Add'}
+    >
       <div className="relative h-16 bg-[#0b0e14] flex items-center justify-center">
         {asset.kind !== 'audio' ? (
           <img src={`/api/media/${asset.id}/thumb`} alt="" className="h-full w-full object-contain" draggable={false}

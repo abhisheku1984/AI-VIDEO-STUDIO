@@ -25,13 +25,13 @@ Facebook — with letterbox or centre-crop aspect re-targeting).
 | Area | Features |
 |---|---|
 | Import | Video/audio/image via ffprobe; metadata; thumbnail + waveform caches; corrupted files rejected; missing-file detection + relink; 540p proxy generation |
-| Timeline | Multi video/audio/text tracks; drag-move; speed-aware trim/split/ripple; duplicate; snapping; zoom; track lock/mute/hide; waveforms; thumbnails |
+| Timeline | Multi video/audio/text tracks; **drag media from library onto tracks**; drag-move; speed-aware trim/split/ripple; duplicate; **right-click context menu (split/speed/fades/keyframe/silence)**; **Ctrl-click multi-select**; snap toggle; zoom-to-fit; **auto-scroll during playback**; playhead scrub on lanes; resizable panel; waveforms; thumbnails |
 | Clip engine | Speed 0.25–4× (slow-mo/fast-mo, source-bounded), keyframed position + volume, colour grading (brightness/contrast/saturation/temperature), blur/sharpen/vignette/grain, audio FX (noise reduction, 3-band EQ, compressor, limiter, reverb) |
-| Preview | Real-time compositor with the same transform model as export; playback rate follows speed; keyframed position/volume animate; aspect/zoom/safe guides/fullscreen |
+| Preview | Real-time compositor with the same transform model as export; **drag the selected clip directly in the preview** (with selection outline); playback rate follows speed; keyframed position/volume animate; aspect/zoom/safe guides/fullscreen |
 | Export | Real FFmpeg render planner (overlay compositing, drawtext, setpts/atempo speed, afade/adelay/apad/amix, eq/colorbalance/gblur/unsharp/vignette/noise, afftdn/equalizer/acompressor/alimiter/aecho, watermark), live `-progress`, cancel, error surfacing, history, letterbox + crop modes |
 | AI (M3/M4) | Provider-independent transcription + captions (EN/HI lists for fillers), rule-based assistant with honest no-ops, local silence/jump-cut plans, long-to-short proposals (speech × scene heuristics), TTS narration. Works with any OpenAI-compatible endpoint (cloud or fully local); nothing uploads until you configure one |
 | Studio (M5) | Brand watermark on exports, templates (save/create), publishing packs (multi-preset batch), thumbnail designer (still-frame render), vertical 9:16 centre-crop shorts |
-| Projects (M6 foundations) | SQLite registry, autosave, version history (20 snapshots/project) + restore, undo/redo, duplicate, project settings |
+| Projects (M6 foundations) | SQLite registry, autosave, version history (20 snapshots/project) + restore, undo/redo with **burst coalescing** (slider/text edits = one undo step), duplicate, project settings, **J/K/L + ? shortcut overlay** |
 | Transparency | About dialog shows FFmpeg version + licence; unavailable features say so instead of faking buttons |
 
 ## Architecture

@@ -1,17 +1,19 @@
 /**
  * Timeline: multitrack editing surface — drag/move, trim handles, split, snapping,
- * waveforms, thumbnails, playhead scrubbing, zoom. All edits commit through the store
- * (one gesture = one undo step).
+ * waveforms, thumbnails, playhead scrubbing, zoom, drag-drop from library,
+ * right-click context menu, multi-select, auto-scroll during playback.
+ * All edits commit through the store (one gesture = one undo step).
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AudioLines, Camera, Eye, EyeOff, Image as ImageIcon, Lock, LockOpen, MousePointer2, Plus, Scissors, Text as TextIcon, Trash2, Type, Volume2, VolumeX, Copy,
+  AudioLines, Camera, Copy, Eye, EyeOff, Image as ImageIcon, Lock, LockOpen, Magnet,
+  MousePointer2, Scissors, Text as TextIcon, Trash2, Type, Volume2, VolumeX,
 } from 'lucide-react';
 import { useEditor } from '../store';
-import { clipEnd, docEnd, type Clip, type ProjectDocument } from '../../../src/core/timeline';
+import { clipEnd, docEnd, type Clip, type MediaAsset, type ProjectDocument } from '../../../src/core/timeline';
 
 const HEADER_W = 168;
-const ROW_H = { video: 60, audio: 52, text: 44 };
+const ROW_H = { video: 64, audio: 56, text: 48 };
 const SNAP_PX = 8;
 
 interface DragState {
@@ -39,12 +41,13 @@ export default function Timeline() {
   const laneRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [scrubbing, setScrubbing] = useState(false);
+  const [ctx, setCtx] = useState<{ x: number; y: number; clipId: string } | null>(null);
+  const [dropTrack, setDropTrack] = useState<string | null>(null);
 
   const pxPerSec = editor.zoom;
   const totalDur = doc ? Math.max(docEnd(doc) + 8, 30) : 30;
   const laneW = totalDur * pxPerSec;
 
-  // ruler step adaptive to zoom
   const step = useMemo(() => {
     for (const s of [0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300]) {
       if (s * pxPerSec >= 70) return s;
@@ -63,16 +66,40 @@ export default function Timeline() {
   );
 
   const seekFromClientX = useCallback(
-    (clientX: number) => {
-      editor.seek(xToTime(clientX));
-    },
+    (clientX: number) => editor.seek(xToTime(clientX)),
     [editor, xToTime],
   );
 
-  // ruler scrub
-  const onRulerPointerDown = (e: React.PointerEvent) => {
+  // lane/ruler scrubbing via window listeners (no capture juggling)
+  useEffect(() => {
+    if (!scrubbing) return;
+    const move = (e: PointerEvent) => seekFromClientX(e.clientX);
+    const up = () => setScrubbing(false);
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+    return () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+    };
+  }, [scrubbing, seekFromClientX]);
+
+  // auto-scroll to keep the playhead visible during playback
+  useEffect(() => {
+    if (!editor.playing) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const x = editor.currentTime * pxPerSec;
+    if (x < el.scrollLeft + 24 || x > el.scrollLeft + el.clientWidth - 96) {
+      el.scrollLeft = Math.max(0, x - el.clientWidth * 0.3);
+    }
+  }, [editor.currentTime, editor.playing, pxPerSec]);
+
+  const startScrub = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    editor.select([]);
     setScrubbing(true);
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
     seekFromClientX(e.clientX);
   };
 
@@ -91,6 +118,7 @@ export default function Timeline() {
   );
 
   const snap = (time: number, exclude?: string): number => {
+    if (!editor.snapEnabled) return time;
     const threshold = SNAP_PX / pxPerSec;
     let best = time;
     let bestD = threshold;
@@ -106,12 +134,18 @@ export default function Timeline() {
 
   const beginDrag = (e: React.PointerEvent, clip: Clip, kind: DragState['kind']) => {
     e.stopPropagation();
+    if (e.button !== 0) return;
     const track = doc!.tracks.find((tr) => tr.id === clip.trackId)!;
     if (track.locked) {
       editor.toast('warn', `Track ${track.name} is locked`);
       return;
     }
-    editor.select([clip.id]);
+    if (kind === 'move' && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+      const cur = editor.selection?.clipIds ?? [];
+      editor.select(cur.includes(clip.id) ? cur.filter((id) => id !== clip.id) : [...cur, clip.id]);
+      return;
+    }
+    if (!editor.selection?.clipIds.includes(clip.id)) editor.select([clip.id]);
     const grabOffset = kind === 'move' ? xToTime(e.clientX) - clip.start : 0;
     setDrag({
       kind,
@@ -134,7 +168,6 @@ export default function Timeline() {
         if (!d) return d;
         if (d.kind === 'move') {
           const start = Math.max(0, snap(time - d.grabOffsetSec, d.clipId));
-          // find compatible track under pointer Y
           const rows = document.elementsFromPoint(e.clientX, e.clientY) as HTMLElement[];
           const laneEl = rows.find((r) => r.dataset?.trackId);
           const targetTrack = laneEl?.dataset.trackId ?? d.currentTrackId;
@@ -149,7 +182,6 @@ export default function Timeline() {
           const applied = newStart - d.orig.start;
           return { ...d, currentStart: newStart, currentIn: d.orig.inPoint + applied, currentDur: d.orig.duration - applied };
         }
-        // trimR
         const end = snap(time, d.clipId);
         const maxEnd = d.orig.inPoint + (maxSourceDuration(doc, d.orig) ?? d.orig.duration);
         const newEnd = Math.min(Math.max(d.orig.start + 0.05, end), maxEnd);
@@ -177,13 +209,34 @@ export default function Timeline() {
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
   }, [drag, doc, editor, xToTime]);
 
+  // close context menu on any outside interaction
+  useEffect(() => {
+    if (!ctx) return;
+    const close = () => setCtx(null);
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('wheel', close);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('wheel', close);
+    };
+  }, [ctx]);
+
   if (!doc) return <div className="h-full flex items-center justify-center text-slate-500 text-sm">No project</div>;
+
+  const fitZoom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dur = Math.max(docEnd(doc), 5);
+    editor.setZoom((el.clientWidth - 30) / dur);
+  };
 
   const displayClip = (c: Clip): Clip => {
     if (drag && drag.clipId === c.id) {
@@ -196,6 +249,8 @@ export default function Timeline() {
     track,
     clips: doc.clips.filter((c) => c.trackId === track.id).sort((a, b) => a.start - b.start),
   }));
+
+  const ctxClip = ctx ? doc.clips.find((c) => c.id === ctx.clipId) : null;
 
   return (
     <div className="h-full flex flex-col bg-[#0d1119] min-h-0">
@@ -211,14 +266,22 @@ export default function Timeline() {
         <button className="btn-ghost" title="Duplicate selected clip (Ctrl+D)" disabled={!editor.selection} onClick={() => editor.duplicateSelected()}>
           <Copy size={13} /> Duplicate
         </button>
-        <button className="btn-ghost !text-red-400" title="Delete selected clip (Del)" disabled={!editor.selection} onClick={() => editor.deleteSelected()}>
+        <button className="btn-ghost !text-red-400" title="Delete selected clip(s) (Del)" disabled={!editor.selection} onClick={() => editor.deleteSelected()}>
           <Trash2 size={13} /> Delete
         </button>
         <div className="w-px h-4 bg-[#2a3244] mx-1" />
-        <span className="text-slate-500 flex items-center gap-1">
-          <MousePointer2 size={12} /> Drag to move · edges to trim · S split
-        </span>
+        <button
+          className={`btn-ghost ${editor.snapEnabled ? '!text-indigo-300 !bg-indigo-600/20' : ''}`}
+          title="Toggle magnetic snapping"
+          onClick={() => editor.toggleSnap()}
+        >
+          <Magnet size={13} /> Snap
+        </button>
+        <button className="btn-ghost" title="Zoom to fit project" onClick={fitZoom}>Fit</button>
         <div className="flex-1" />
+        <span className="text-slate-500 flex items-center gap-1">
+          <MousePointer2 size={12} /> drag media here · drag edges to trim · right-click for actions · Ctrl-click to multi-select
+        </span>
         <button className="btn-ghost" title="Add text track" onClick={() => editor.addTrack('text')}>
           <Type size={13} /> Text
         </button>
@@ -291,7 +354,9 @@ export default function Timeline() {
         </div>
 
         {/* lanes */}
-        <div ref={scrollRef} className="flex-1 overflow-auto relative min-w-0"
+        <div
+          ref={scrollRef}
+          className="flex-1 overflow-auto relative min-w-0"
           onWheel={(e) => {
             if (e.ctrlKey || e.metaKey) {
               e.preventDefault();
@@ -303,9 +368,7 @@ export default function Timeline() {
             {/* ruler */}
             <div
               className="h-7 sticky top-0 z-20 bg-[#10141f] border-b border-[#1d2433] cursor-ew-resize select-none"
-              onPointerDown={onRulerPointerDown}
-              onPointerMove={(e) => scrubbing && seekFromClientX(e.clientX)}
-              onPointerUp={() => setScrubbing(false)}
+              onPointerDown={startScrub}
             >
               {Array.from({ length: Math.ceil(totalDur / step) + 1 }, (_, i) => {
                 const sec = i * step;
@@ -319,13 +382,47 @@ export default function Timeline() {
             </div>
 
             {/* rows */}
-            <div ref={laneRef} className="relative" data-lane-root>
+            <div ref={laneRef} className="relative">
               {grouped.map(({ track, clips }) => (
                 <div
                   key={track.id}
-                  data-track-id={track.kind === 'video' || track.kind === 'audio' || track.kind === 'text' ? track.id : undefined}
-                  className={`relative border-b border-[#161c29] ${track.hidden ? 'opacity-40' : ''}`}
+                  data-track-id={track.id}
+                  className={`relative border-b border-[#161c29] ${track.hidden ? 'opacity-40' : ''} transition-colors ${
+                    dropTrack === track.id ? 'ring-1 ring-inset ring-indigo-400 bg-indigo-500/5' : ''
+                  }`}
                   style={{ height: ROW_H[track.kind], background: 'repeating-linear-gradient(90deg, rgba(255,255,255,0.012) 0 1px, transparent 1px 100%)' }}
+                  onPointerDown={startScrub}
+                  onDragOver={(e) => {
+                    if (e.dataTransfer.types.includes('application/x-studio-asset')) {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'copy';
+                      setDropTrack(track.id);
+                    }
+                  }}
+                  onDragLeave={() => setDropTrack((t) => (t === track.id ? null : t))}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDropTrack(null);
+                    if (!e.dataTransfer.types.includes('application/x-studio-asset')) return;
+                    try {
+                      const asset = JSON.parse(e.dataTransfer.getData('application/x-studio-asset')) as MediaAsset;
+                      if (track.locked) {
+                        editor.toast('warn', `Track ${track.name} is locked`);
+                        return;
+                      }
+                      const compatible =
+                        (track.kind === 'video' && (asset.kind === 'video' || asset.kind === 'image')) ||
+                        (track.kind === 'audio' && asset.kind === 'audio');
+                      if (!compatible) {
+                        editor.toast('error', `A ${asset.kind} file cannot go on a ${track.kind} track`);
+                        return;
+                      }
+                      const t = snap(xToTime(e.clientX));
+                      editor.addAssetToTimeline(asset, t, track.id);
+                    } catch {
+                      // foreign drag payload; ignore
+                    }
+                  }}
                 >
                   {clips.map((c) => (
                     <ClipView
@@ -336,12 +433,34 @@ export default function Timeline() {
                       height={ROW_H[track.kind]}
                       selected={Boolean(editor.selection?.clipIds.includes(c.id))}
                       locked={track.locked}
+                      multiSelected={(editor.selection?.clipIds.length ?? 0) > 1 && Boolean(editor.selection?.clipIds.includes(c.id))}
+                      dragging={drag?.clipId === c.id ? drag.currentStart : undefined}
                       onPointerDown={(e, kind) => beginDrag(e, c, kind)}
-                      onSelect={() => editor.select([c.id])}
+                      onSelect={(additive) => {
+                        const cur = editor.selection?.clipIds ?? [];
+                        if (additive) {
+                          editor.select(cur.includes(c.id) ? cur.filter((id) => id !== c.id) : [...cur, c.id]);
+                        } else {
+                          editor.select([c.id]);
+                        }
+                      }}
+                      onContextMenu={(x, y) => {
+                        editor.select([c.id]);
+                        setCtx({ x, y, clipId: c.id });
+                      }}
                     />
                   ))}
                 </div>
               ))}
+
+              {/* empty-state hint */}
+              {doc.clips.length === 0 && (
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
+                  <div className="text-slate-500 text-xs bg-[#0d1119]/80 border border-dashed border-[#2a3244] rounded px-4 py-2">
+                    Drag media from the library onto a track · or click <b className="text-slate-400">Import</b> then <b className="text-slate-400">Add</b>
+                  </div>
+                </div>
+              )}
 
               {/* playhead */}
               <div
@@ -354,6 +473,55 @@ export default function Timeline() {
           </div>
         </div>
       </div>
+
+      {/* right-click context menu */}
+      {ctx && ctxClip && (
+        <div
+          className="fixed z-[70] min-w-44 bg-[#161c29] border border-[#2a3244] rounded shadow-2xl py-1 text-xs"
+          style={{ left: Math.min(ctx.x, window.innerWidth - 230), top: Math.min(ctx.y, window.innerHeight - 330) }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {[
+            { label: 'Split at playhead (S)', fn: () => editor.splitAt(ctxClip.id, editor.currentTime) },
+            { label: 'Duplicate (Ctrl+D)', fn: () => editor.duplicateSelected() },
+            { label: 'Delete (Del)', fn: () => editor.deleteSelected(), danger: true },
+          ].map((it) => (
+            <button key={it.label} className={`w-full text-left px-3 py-1.5 hover:bg-slate-700/50 ${it.danger ? 'text-red-400' : 'text-slate-200'}`} onClick={() => { it.fn(); setCtx(null); }}>
+              {it.label}
+            </button>
+          ))}
+          <div className="h-px bg-[#2a3244] my-1" />
+          <div className="px-3 py-0.5 text-[9px] uppercase tracking-wide text-slate-500">Speed</div>
+          <div className="flex gap-0.5 px-2 pb-1">
+            {[0.5, 1, 1.5, 2].map((s) => (
+              <button
+                key={s}
+                className={`px-2 py-1 rounded ${Math.abs(ctxClip.speed - s) < 0.01 ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-700/50'}`}
+                onClick={() => { editor.updateSelectedProps({ speed: s }); setCtx(null); }}
+              >
+                {s}×
+              </button>
+            ))}
+          </div>
+          {[
+            { label: 'Fade in 0.5s', fn: () => editor.updateSelectedProps({ fadeIn: 0.5 }) },
+            { label: 'Fade out 0.5s', fn: () => editor.updateSelectedProps({ fadeOut: 0.5 }) },
+            { label: 'Position keyframe @ playhead', fn: () => {
+              const t = Math.min(Math.max(0, editor.currentTime - ctxClip.start), ctxClip.duration);
+              const kfs = [...(ctxClip.keyframes ?? []).filter((k) => Math.abs(k.time - t) > 0.01), { time: Number(t.toFixed(2)), x: ctxClip.transform.x, y: ctxClip.transform.y }];
+              kfs.sort((a, b) => a.time - b.time);
+              editor.updateSelectedProps({ keyframes: kfs });
+              editor.toast('success', `Position keyframe added at +${t.toFixed(2)}s`);
+            } },
+            { label: ctxClip.volume === 0 ? 'Restore volume 100%' : 'Silence clip', fn: () => editor.updateSelectedProps({ volume: ctxClip.volume === 0 ? 1 : 0 }) },
+          ].map((it) => (
+            <button key={it.label} className="w-full text-left px-3 py-1.5 hover:bg-slate-700/50 text-slate-200" onClick={() => { it.fn(); setCtx(null); }}>
+              {it.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -365,7 +533,7 @@ function maxSourceDuration(doc: ProjectDocument, clip: Clip): number | null {
 }
 
 function ClipView({
-  clip, doc, pxPerSec, height, selected, locked, onPointerDown, onSelect,
+  clip, doc, pxPerSec, height, selected, locked, multiSelected, dragging, onPointerDown, onSelect, onContextMenu,
 }: {
   clip: Clip;
   doc: ProjectDocument;
@@ -373,8 +541,11 @@ function ClipView({
   height: number;
   selected: boolean;
   locked: boolean;
-  onPointerDown: (e: React.PointerEvent, kind: DragState['kind']) => void;
-  onSelect: () => void;
+  multiSelected: boolean;
+  dragging?: number;
+  onPointerDown: (e: React.PointerEvent, kind: 'move' | 'trimL' | 'trimR') => void;
+  onSelect: (additive: boolean) => void;
+  onContextMenu: (x: number, y: number) => void;
 }) {
   const asset = clip.assetId ? doc.assets.find((a) => a.id === clip.assetId) : null;
   const [wave, setWave] = useState<number[] | null>(null);
@@ -392,7 +563,7 @@ function ClipView({
     return () => {
       cancelled = true;
     };
-  }, [asset?.id, clip.type]);
+  }, [asset?.id, clip.type, height]);
 
   useEffect(() => {
     if (!wave || !canvasRef.current) return;
@@ -419,8 +590,8 @@ function ClipView({
 
   return (
     <div
-      className={`absolute rounded overflow-hidden border cursor-grab active:cursor-grabbing group ${
-        selected ? 'border-indigo-400 ring-1 ring-indigo-400' : 'border-black/40'
+      className={`absolute rounded border cursor-grab active:cursor-grabbing group ${
+        selected ? 'border-indigo-400 ring-1 ring-indigo-400' : multiSelected ? 'border-indigo-300/70 ring-1 ring-indigo-300/40' : 'border-black/40'
       } ${locked ? 'opacity-60' : ''}`}
       style={{
         left: clip.start * pxPerSec,
@@ -438,7 +609,12 @@ function ClipView({
       onPointerDown={(e) => onPointerDown(e, 'move')}
       onClick={(e) => {
         e.stopPropagation();
-        onSelect();
+        onSelect(e.ctrlKey || e.metaKey || e.shiftKey);
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenu(e.clientX, e.clientY);
       }}
       title={`${asset?.fileName ?? (clip.text ?? 'Text')} · ${clip.duration.toFixed(2)}s`}
     >
@@ -446,7 +622,7 @@ function ClipView({
         <img
           src={`/api/media/${asset.id}/thumb`}
           alt=""
-          className="absolute inset-0 w-full h-full object-cover opacity-50 pointer-events-none"
+          className="absolute inset-0 w-full h-full object-cover opacity-50 rounded pointer-events-none"
           draggable={false}
           onError={(e) => ((e.target as HTMLImageElement).style.display = 'none')}
         />
@@ -460,18 +636,28 @@ function ClipView({
       </div>
       {/* trim handles */}
       <div
-        className="absolute left-0 top-0 bottom-0 w-2 cursor-w-resize bg-indigo-500/0 hover:bg-indigo-500/60 transition-colors"
+        className="absolute left-0 top-0 bottom-0 w-2.5 cursor-w-resize group-hover:bg-indigo-500/30 bg-indigo-500/0 hover:bg-indigo-500/70 transition-colors flex items-center justify-center"
         onPointerDown={(e) => onPointerDown(e, 'trimL')}
-      />
+      >
+        <div className="w-px h-1/2 bg-white/0 group-hover:bg-white/50" />
+      </div>
       <div
-        className="absolute right-0 top-0 bottom-0 w-2 cursor-e-resize bg-indigo-500/0 hover:bg-indigo-500/60 transition-colors"
+        className="absolute right-0 top-0 bottom-0 w-2.5 cursor-e-resize group-hover:bg-indigo-500/30 bg-indigo-500/0 hover:bg-indigo-500/70 transition-colors flex items-center justify-center"
         onPointerDown={(e) => onPointerDown(e, 'trimR')}
-      />
+      >
+        <div className="w-px h-1/2 bg-white/0 group-hover:bg-white/50" />
+      </div>
       {clip.fadeIn > 0 && (
         <div className="absolute left-0 top-0 bottom-0 bg-gradient-to-r from-black/70 to-transparent pointer-events-none" style={{ width: clip.fadeIn * pxPerSec }} />
       )}
       {clip.fadeOut > 0 && (
         <div className="absolute right-0 top-0 bottom-0 bg-gradient-to-l from-black/70 to-transparent pointer-events-none" style={{ width: clip.fadeOut * pxPerSec }} />
+      )}
+      {/* live position badge while dragging */}
+      {dragging !== undefined && (
+        <div className="absolute -top-5 left-0 z-40 text-[10px] bg-indigo-600 text-white rounded px-1.5 py-0.5 font-mono pointer-events-none whitespace-nowrap shadow-lg">
+          {dragging.toFixed(2)}s
+        </div>
       )}
     </div>
   );

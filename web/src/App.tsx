@@ -15,20 +15,50 @@ import { SettingsDialog, AboutDialog } from './components/SettingsDialog';
 import AIDialog from './components/AIDialog';
 import SubtitlesDialog from './components/SubtitlesDialog';
 import ToolsDialog from './components/ToolsDialog';
+import { Modal } from './components/ExportDialog';
 import { useEditor } from './store';
 import { api } from './api';
 import { docEnd } from '../../src/core/timeline';
 import type { ProjectDocument } from '../../src/core/timeline';
 
-type Dialog = 'export' | 'projects-open' | 'projects-new' | 'settings' | 'about' | 'ai' | 'subtitles' | 'tools' | null;
+type Dialog = 'export' | 'projects-open' | 'projects-new' | 'settings' | 'about' | 'ai' | 'subtitles' | 'tools' | 'help' | null;
 type ToolsTab = 'voice' | 'templates' | 'brand' | 'shorts' | 'publish' | 'thumb' | 'versions';
 
 export default function App() {
   const editor = useEditor();
   const [dialog, setDialog] = useState<Dialog>(null);
   const [toolsTab, setToolsTab] = useState<ToolsTab>('voice');
+  const [timelineH, setTimelineH] = useState(() => {
+    const stored = Number(localStorage.getItem('studio.timelineH'));
+    return Number.isFinite(stored) && stored >= 160 ? stored : 320;
+  });
+  const resizing = useRef(false);
   const dialogRef = useRef<Dialog>(null);
   dialogRef.current = dialog;
+
+  // resizable timeline divider
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      if (!resizing.current) return;
+      const h = Math.min(Math.max(160, window.innerHeight - e.clientY), window.innerHeight - 220);
+      setTimelineH(h);
+    };
+    const up = () => {
+      if (resizing.current) {
+        resizing.current = false;
+        setTimelineH((h) => {
+          localStorage.setItem('studio.timelineH', String(h));
+          return h;
+        });
+      }
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    return () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+  }, []);
 
   // first-run: create/open a project automatically? Show open dialog.
   useEffect(() => {
@@ -99,6 +129,15 @@ export default function App() {
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         editor.seek(editor.currentTime + (e.shiftKey ? 1 : 1 / doc.fps));
+      } else if (e.key.toLowerCase() === 'j') {
+        editor.seek(editor.currentTime - (e.shiftKey ? 5 : 1));
+      } else if (e.key.toLowerCase() === 'k') {
+        editor.setPlaying(false);
+      } else if (e.key.toLowerCase() === 'l') {
+        if (e.shiftKey) editor.seek(editor.currentTime + 5);
+        else editor.setPlaying(true);
+      } else if (e.key === '?') {
+        setDialog('help');
       } else if (e.key === 'Home') {
         editor.seek(0);
       } else if (e.key === 'End') {
@@ -142,7 +181,14 @@ export default function App() {
             <Preview />
             <Inspector />
           </div>
-          <div className="h-[300px] border-t border-[#1d2433] min-h-0">
+          <div
+            className="h-1.5 cursor-row-resize bg-[#161c29] hover:bg-indigo-600/60 transition-colors shrink-0"
+            title="Drag to resize the timeline"
+            onPointerDown={(e) => {
+              if (e.button === 0) resizing.current = true;
+            }}
+          />
+          <div style={{ height: timelineH }} className="border-t border-[#1d2433] min-h-0">
             <Timeline />
           </div>
         </div>
@@ -184,6 +230,34 @@ export default function App() {
             editor.loadDoc(doc);
           }}
         />
+      )}
+      {dialog === 'help' && (
+        <Modal title="Keyboard shortcuts" onClose={() => setDialog(null)} wide>
+          <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-[11px] text-slate-300">
+            {[
+              ['Space', 'Play / pause'],
+              ['← / →', 'Previous / next frame'],
+              ['Shift+← / →', 'Jump 1 second'],
+              ['J / K / L', 'Rewind / pause / play (Shift: 5s)'],
+              ['Home / End', 'Go to start / end'],
+              ['S', 'Split selected clip at playhead'],
+              ['Ctrl+D', 'Duplicate selected clip'],
+              ['Del / Backspace', 'Delete selected clip(s)'],
+              ['Ctrl+click clip', 'Add to / remove from selection'],
+              ['Right-click clip', 'Context menu (speed, fades, keyframe…)'],
+              ['Ctrl+Z / Ctrl+Shift+Z', 'Undo / redo'],
+              ['Ctrl+S', 'Save project'],
+              ['Ctrl+wheel on timeline', 'Zoom timeline'],
+              ['Drag media → track', 'Insert at that spot'],
+              ['?', 'This help'],
+            ].map(([k, v]) => (
+              <div key={k} className="flex gap-2">
+                <span className="font-mono text-indigo-300 w-40 shrink-0">{k}</span>
+                <span className="text-slate-400">{v}</span>
+              </div>
+            ))}
+          </div>
+        </Modal>
       )}
     </div>
   );

@@ -46,11 +46,14 @@ class EditorStore {
   toasts: Toast[] = [];
   autosaveEnabled = true;
   lastSavedAt: string | null = null;
+  snapEnabled = true;
 
   private history = new History<ProjectDocument | null>(null);
   private listeners = new Set<() => void>();
   private toastId = 0;
   private snapshotVersion = 0;
+  private lastCoalesceKey: string | null = null;
+  private lastCoalesceTime = 0;
 
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
@@ -109,8 +112,8 @@ class EditorStore {
     this.emit();
   }
 
-  /** Commit a mutation through the undo stack. mutator must be pure-ish (works on a clone). */
-  commit(mutator: (doc: ProjectDocument) => void, describe?: () => string) {
+  /** Commit a mutation through the undo stack. Bursts with the same coalesceKey merge into ONE undo step. */
+  commit(mutator: (doc: ProjectDocument) => void, coalesceKey?: string) {
     if (!this.doc) return;
     const next = cloneDoc(this.doc);
     try {
@@ -119,10 +122,23 @@ class EditorStore {
       this.toast('error', err instanceof Error ? err.message : 'Operation failed');
       return;
     }
+    const now = Date.now();
+    const coalesce =
+      Boolean(coalesceKey) &&
+      coalesceKey === this.lastCoalesceKey &&
+      now - this.lastCoalesceTime < 900 &&
+      this.history.canUndo();
     this.doc = next;
     this.dirty = true;
-    this.history.push(cloneDoc(next));
-    void describe;
+    if (coalesce) this.history.replace(cloneDoc(next));
+    else this.history.push(cloneDoc(next));
+    this.lastCoalesceKey = coalesceKey ?? null;
+    this.lastCoalesceTime = now;
+    this.emit();
+  }
+
+  toggleSnap() {
+    this.snapEnabled = !this.snapEnabled;
     this.emit();
   }
 
@@ -132,6 +148,7 @@ class EditorStore {
     if (prev) {
       this.doc = prev;
       this.dirty = true;
+      this.lastCoalesceKey = null;
       this.emit();
     } else {
       this.toast('info', 'Nothing to undo');
@@ -144,6 +161,7 @@ class EditorStore {
     if (next) {
       this.doc = next;
       this.dirty = true;
+      this.lastCoalesceKey = null;
       this.emit();
     } else {
       this.toast('info', 'Nothing to redo');
@@ -266,12 +284,12 @@ class EditorStore {
     this.commit((doc) => duplicateClip(doc, ids[0]));
   }
 
-  updateSelectedProps(patch: Parameters<typeof updateClipProps>[2]) {
+  updateSelectedProps(patch: Parameters<typeof updateClipProps>[2], coalesceKey?: string) {
     const sel = this.selection?.clipIds ?? [];
     if (!sel.length) return;
     this.commit((doc) => {
       for (const id of sel) updateClipProps(doc, id, patch);
-    });
+    }, coalesceKey);
   }
 
   updateTrack(trackId: string, patch: { locked?: boolean; muted?: boolean; hidden?: boolean; name?: string }) {
