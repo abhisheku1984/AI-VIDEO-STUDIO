@@ -14,6 +14,15 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const [height, setHeight] = useState(1080);
   const [fps, setFps] = useState(30);
 
+  // AI provider config (Milestone 3)
+  const [asrUrl, setAsrUrl] = useState('');
+  const [asrKey, setAsrKey] = useState('');
+  const [asrModel, setAsrModel] = useState('whisper-1');
+  const [ttsUrl, setTtsUrl] = useState('');
+  const [ttsKey, setTtsKey] = useState('');
+  const [ttsModel, setTtsModel] = useState('tts-1');
+  const [ttsVoice, setTtsVoice] = useState('alloy');
+
   useEffect(() => {
     if (!doc) return;
     setName(doc.name);
@@ -22,7 +31,21 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
     setFps(doc.fps);
   }, [doc?.id]);
 
-  const apply = () => {
+  useEffect(() => {
+    api.aiSettings().then((s) => {
+      if (s.asr?.configured) {
+        setAsrUrl(s.asr.baseUrl ?? '');
+        setAsrModel(s.asr.model ?? 'whisper-1');
+      }
+      if (s.tts?.configured) {
+        setTtsUrl(s.tts.baseUrl ?? '');
+        setTtsModel(s.tts.model ?? 'tts-1');
+        setTtsVoice(s.tts.voice ?? 'alloy');
+      }
+    }).catch(() => undefined);
+  }, []);
+
+  const apply = async () => {
     if (!doc) return;
     editor.commit((d) => {
       d.name = name || d.name;
@@ -30,12 +53,22 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
       d.height = Math.max(16, Math.round(height / 2) * 2);
       d.fps = fps;
     });
-    editor.toast('success', 'Project settings updated');
+    try {
+      await api.saveAiSettings({
+        asr: asrUrl ? { baseUrl: asrUrl, apiKey: asrKey || undefined, model: asrModel || 'whisper-1' } : null,
+        tts: ttsUrl ? { baseUrl: ttsUrl, apiKey: ttsKey || undefined, model: ttsModel || 'tts-1', voice: ttsVoice || 'alloy' } : null,
+      });
+    } catch (err) {
+      editor.toast('error', err instanceof Error ? err.message : 'AI settings save failed');
+      return;
+    }
+    editor.toast('success', 'Settings saved (stored locally only)');
     onClose();
   };
 
   return (
-    <Modal title="Project settings" onClose={onClose}>
+    <Modal title="Settings" onClose={onClose} wide>
+      <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wide mb-2">Project</div>
       <label className="block text-[10px] text-slate-400 mb-2">
         Name
         <input className="input w-full mt-1" value={name} onChange={(e) => setName(e.target.value)} />
@@ -58,8 +91,33 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           </select>
         </label>
       </div>
-      <div className="text-[9px] text-slate-500 mb-3">Clips already on the timeline keep their timings; the frame is re-letterboxed on export.</div>
-      <button className="btn-primary w-full justify-center" onClick={apply}>Apply</button>
+      <div className="text-[9px] text-slate-500 mb-4">Clips already on the timeline keep their timings; the frame is re-letterboxed on export.</div>
+
+      <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wide mb-2">AI providers (optional — stored locally, sent nowhere else)</div>
+      <div className="text-[10px] text-slate-500 mb-2">
+        Works with any OpenAI-compatible endpoint: cloud APIs or fully local servers (whisper.cpp, faster-whisper-server, openedai-speech).
+        Clearing the URL disables the provider — features then say so honestly instead of faking results.
+      </div>
+      <div className="grid grid-cols-3 gap-2 mb-1.5">
+        <label className="text-[10px] text-slate-400 col-span-3">Transcription (ASR) base URL</label>
+        <input className="input col-span-3" value={asrUrl} onChange={(e) => setAsrUrl(e.target.value)} placeholder="http://localhost:9000/v1  (empty = disabled)" />
+        <label className="text-[10px] text-slate-400">API key (optional)</label>
+        <input className="input col-span-3" type="password" value={asrKey} onChange={(e) => setAsrKey(e.target.value)} placeholder="sk-…" />
+        <label className="text-[10px] text-slate-400">Model</label>
+        <input className="input" value={asrModel} onChange={(e) => setAsrModel(e.target.value)} placeholder="whisper-1" />
+      </div>
+      <div className="grid grid-cols-3 gap-2 mb-3">
+        <label className="text-[10px] text-slate-400 col-span-3">Text-to-speech (TTS) base URL</label>
+        <input className="input col-span-3" value={ttsUrl} onChange={(e) => setTtsUrl(e.target.value)} placeholder="http://localhost:8000/v1  (empty = disabled)" />
+        <label className="text-[10px] text-slate-400">API key (optional)</label>
+        <input className="input col-span-3" type="password" value={ttsKey} onChange={(e) => setTtsKey(e.target.value)} placeholder="sk-…" />
+        <label className="text-[10px] text-slate-400">Model</label>
+        <input className="input" value={ttsModel} onChange={(e) => setTtsModel(e.target.value)} placeholder="tts-1" />
+        <label className="text-[10px] text-slate-400">Voice</label>
+        <input className="input" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} placeholder="alloy" />
+      </div>
+
+      <button className="btn-primary w-full justify-center" onClick={() => void apply()}>Save settings</button>
     </Modal>
   );
 }

@@ -7,7 +7,7 @@ import {
   ChevronFirst, ChevronLast, Maximize2, Pause, Play, Shield, ShieldOff, SkipBack, SkipForward, Square,
 } from 'lucide-react';
 import { useEditor } from '../store';
-import { clipEnd, docEnd, type Clip, type TextStyle } from '../../../src/core/timeline';
+import { clipEnd, docEnd, keyframeValueAt, type Clip, type TextStyle } from '../../../src/core/timeline';
 
 const ASPECT_OPTIONS: Record<string, { w: number; h: number } | null> = {
   project: null,
@@ -234,26 +234,42 @@ function ClipLayer({
 
   useEffect(() => {
     if (!asset || asset.kind === 'image') return;
-    const el = mediaRef.current as HTMLVideoElement | null;
+    const el = mediaRef.current as HTMLVideoElement | HTMLAudioElement | null;
     if (!el) return;
     const target = Math.min(asset.duration ?? Infinity, Math.max(0, localTime));
     const drift = Math.abs(el.currentTime - target);
+    // keyframed volume (animated) + static volume, clamped to browser max 1
+    const kfVol = keyframeValueAt(clip, t - clip.start, 'volume');
+    const gain = Math.min(1, Math.max(0, (kfVol ?? clip.volume) * (track?.muted ? 0 : 1)));
     if (playing) {
-      if (el.paused && drift < 0.25) {
-        el.volume = Math.min(1, Math.max(0, clip.volume * (track?.muted ? 0 : 1)));
+      if (Math.abs(el.playbackRate - (clip.speed || 1)) > 0.01) el.playbackRate = clip.speed || 1;
+      if (el.paused && drift < 0.3 * (clip.speed || 1)) {
+        el.volume = gain;
         void el.play().catch(() => undefined);
-      } else if (drift > 0.35) {
+      } else if (drift > 0.4 * (clip.speed || 1)) {
         el.currentTime = target;
-        el.volume = Math.min(1, Math.max(0, clip.volume * (track?.muted ? 0 : 1)));
+        el.volume = gain;
         void el.play().catch(() => undefined);
       }
     } else {
       if (!el.paused) el.pause();
-      if (drift > (1 / (doc.fps || 30)) * 1.2) el.currentTime = target;
+      if (drift > (1 / (doc.fps || 30)) * 1.5 * (clip.speed || 1)) el.currentTime = target;
     }
-  }, [localTime, playing, asset, clip.volume, track?.muted, doc.fps]);
+  }, [localTime, playing, asset, clip.volume, clip.speed, clip.keyframes, track?.muted, doc.fps, t, clip.start, clip]);
 
-  const xf = clip.transform;
+  // keyframed position overrides transform x/y in preview (export builds FFmpeg expressions from the same keyframes)
+  const kfX = keyframeValueAt(clip, t - clip.start, 'x');
+  const kfY = keyframeValueAt(clip, t - clip.start, 'y');
+  const xf = { ...clip.transform, x: kfX ?? clip.transform.x, y: kfY ?? clip.transform.y };
+
+  // CSS approximation of the export filter chain (blur/eq/temperature; sharpen/grain/vignette render on export)
+  const f = clip.filters ?? {};
+  const cssParts: string[] = [];
+  if (f.brightness) cssParts.push(`brightness(${1 + f.brightness})`);
+  if (f.contrast !== undefined && f.contrast !== 1) cssParts.push(`contrast(${f.contrast})`);
+  if (f.saturation !== undefined && f.saturation !== 1) cssParts.push(`saturate(${f.saturation})`);
+  if (f.temperature) cssParts.push(f.temperature > 0 ? `sepia(${f.temperature * 0.35})` : `hue-rotate(${f.temperature * 15}deg) saturate(1.1)`);
+  if (f.blur) cssParts.push(`blur(${f.blur * 14}px)`);
   const style: React.CSSProperties = {
     position: 'absolute',
     left: `${50 + xf.x * 100}%`,
@@ -263,6 +279,7 @@ function ClipLayer({
     maxWidth: '100%',
     maxHeight: '100%',
     pointerEvents: 'none',
+    filter: cssParts.length ? cssParts.join(' ') : undefined,
   };
 
   if (clip.type === 'text') {

@@ -122,10 +122,10 @@ export const api = {
   deleteProject: (id: string) => request<{ ok: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
   duplicateProject: (id: string) => request(`/api/projects/${id}/duplicate`, { method: 'POST' }),
 
-  startExport: (projectId: string, presetId: string, aspectOverride?: { width: number; height: number }) =>
-    request<{ jobId: string; estimated: number | null }>(`/api/projects/${projectId}/export`, {
+  startExport: (projectId: string, presetId: string, aspectOverride?: { width: number; height: number }, opts?: { cropMode?: 'letterbox' | 'crop'; encoder?: string }) =>
+    request<{ jobId: string; estimated: number | null; command?: string; args?: string[] }>(`/api/projects/${projectId}/export`, {
       method: 'POST',
-      body: JSON.stringify({ presetId, aspectOverride }),
+      body: JSON.stringify({ presetId, aspectOverride, ...opts }),
       headers: { 'Content-Type': 'application/json' },
     }),
   exportJob: (id: string) => request<ExportJobDTO>(`/api/export/jobs/${id}`),
@@ -144,6 +144,54 @@ export const api = {
     request<PlanDTO>('/api/ai/silence-plan', {
       method: 'POST',
       body: JSON.stringify({ doc, assetId, ...opts }),
+      headers: { 'Content-Type': 'application/json' },
+    }),
+
+  // Milestone 3-6 additions
+  aiSettings: () => request<{ asr: { configured: boolean; baseUrl?: string; model?: string; language?: string }; tts: { configured: boolean; baseUrl?: string; model?: string; voice?: string } }>(
+    '/api/settings/ai',
+  ),
+  saveAiSettings: (body: unknown) =>
+    request<{ ok: boolean }>('/api/settings/ai', { method: 'PUT', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } }),
+  transcribe: (assetId: string, saveCuesToProject?: string) =>
+    request<{ text: string; language?: string; cues: CueDTO[]; words: { word: string; start: number; end: number }[]; fillerCues: CueDTO[]; cuesSaved: boolean }>('/api/ai/transcribe', {
+      method: 'POST',
+      body: JSON.stringify({ assetId, saveCuesToProject }),
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  tts: (text: string) => request<{ asset: AssetDTO }>('/api/ai/tts', { method: 'POST', body: JSON.stringify({ text }), headers: { 'Content-Type': 'application/json' } }),
+  assistant: (message: string) => request<{ intent: string; reply: string; actions: { type: string; presetId?: string; speed?: number; targetCount?: number; params?: Record<string, number | boolean>; minSilence?: number; noiseDb?: number }[] }>('/api/ai/assistant', {
+    method: 'POST',
+    body: JSON.stringify({ message }),
+    headers: { 'Content-Type': 'application/json' },
+  }),
+  shorts: (assetId: string, targetCount: number) =>
+    request<{ assetId: string; proposals: { start: number; end: number; score: number; reasons: string[]; label: string }[]; sceneCount: number; notice: string }>('/api/ai/shorts', {
+      method: 'POST',
+      body: JSON.stringify({ assetId, targetCount }),
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  scenes: (assetId: string) => request<{ assetId: string; sceneTimes: number[]; count: number }>('/api/ai/scenes', {
+    method: 'POST', body: JSON.stringify({ assetId }), headers: { 'Content-Type': 'application/json' },
+  }),
+  generateProxy: (assetId: string) => request<{ ok: boolean }>(`/api/media/${assetId}/proxy`, { method: 'POST' }),
+  templates: () => request<{ id: string; name: string; savedAt?: string }[]>('/api/templates'),
+  saveTemplate: (doc: unknown) => request<{ ok: boolean; id: string }>('/api/templates', { method: 'POST', body: JSON.stringify({ doc }), headers: { 'Content-Type': 'application/json' } }),
+  createFromTemplate: (templateId: string, name?: string) =>
+    request('/api/projects/from-template', { method: 'POST', body: JSON.stringify({ templateId, name }), headers: { 'Content-Type': 'application/json' } }),
+  setWatermark: (projectId: string, watermark: { assetId: string; position: string; opacity: number; scale: number } | null) =>
+    request<{ ok: boolean }>(`/api/projects/${projectId}/watermark`, { method: 'PUT', body: JSON.stringify({ watermark }), headers: { 'Content-Type': 'application/json' } }),
+  versions: (projectId: string) => request<{ id: string; savedAt: string; clipCount: number; sizeBytes: number }[]>(`/api/projects/${projectId}/versions`),
+  restoreVersion: (projectId: string, versionId: string) =>
+    request('/api/projects/' + projectId + '/restore', { method: 'POST', body: JSON.stringify({ versionId }), headers: { 'Content-Type': 'application/json' } }),
+  thumbnail: (projectId: string, time: number, width?: number, height?: number) =>
+    request<{ ok: boolean; url: string }>(`/api/projects/${projectId}/thumbnail`, { method: 'POST', body: JSON.stringify({ time, width, height }), headers: { 'Content-Type': 'application/json' } }),
+  encoders: () => request<{ available: string[]; hardware: string[]; note: string }>('/api/system/encoders'),
+
+  startExportWithOptions: (projectId: string, presetId: string, opts?: { aspectOverride?: { width: number; height: number }; cropMode?: 'letterbox' | 'crop'; encoder?: string }) =>
+    request<{ jobId: string; estimated: number | null; command?: string }>(`/api/projects/${projectId}/export`, {
+      method: 'POST',
+      body: JSON.stringify({ presetId, ...opts }),
       headers: { 'Content-Type': 'application/json' },
     }),
 };

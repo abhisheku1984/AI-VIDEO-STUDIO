@@ -14,16 +14,19 @@ import ProjectsDialog from './components/ProjectsDialog';
 import { SettingsDialog, AboutDialog } from './components/SettingsDialog';
 import AIDialog from './components/AIDialog';
 import SubtitlesDialog from './components/SubtitlesDialog';
+import ToolsDialog from './components/ToolsDialog';
 import { useEditor } from './store';
 import { api } from './api';
 import { docEnd } from '../../src/core/timeline';
 import type { ProjectDocument } from '../../src/core/timeline';
 
-type Dialog = 'export' | 'projects-open' | 'projects-new' | 'settings' | 'about' | 'ai' | 'subtitles' | null;
+type Dialog = 'export' | 'projects-open' | 'projects-new' | 'settings' | 'about' | 'ai' | 'subtitles' | 'tools' | null;
+type ToolsTab = 'voice' | 'templates' | 'brand' | 'shorts' | 'publish' | 'thumb' | 'versions';
 
 export default function App() {
   const editor = useEditor();
   const [dialog, setDialog] = useState<Dialog>(null);
+  const [toolsTab, setToolsTab] = useState<ToolsTab>('voice');
   const dialogRef = useRef<Dialog>(null);
   dialogRef.current = dialog;
 
@@ -120,6 +123,10 @@ export default function App() {
         onOpenSettings={() => setDialog('settings')}
         onOpenAbout={() => setDialog('about')}
         onOpenSubtitles={() => setDialog('subtitles')}
+        onOpenTools={(tab) => {
+          if (tab) setToolsTab(tab);
+          setDialog('tools');
+        }}
       />
 
       {missingAssets.length > 0 && (
@@ -169,6 +176,15 @@ export default function App() {
       {dialog === 'about' && <AboutDialog onClose={() => setDialog(null)} />}
       {dialog === 'ai' && <AIDialog onClose={() => setDialog(null)} />}
       {dialog === 'subtitles' && <SubtitlesDialog onClose={() => setDialog(null)} />}
+      {dialog === 'tools' && (
+        <ToolsDialog
+          initialTab={toolsTab}
+          onClose={() => setDialog(null)}
+          onDocReplaced={(doc) => {
+            editor.loadDoc(doc);
+          }}
+        />
+      )}
     </div>
   );
 }

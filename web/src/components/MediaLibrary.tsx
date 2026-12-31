@@ -209,9 +209,27 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
               />
             </>
           ) : (
-            <button className="btn-primary flex-1 justify-center !py-1" onClick={() => editor.addAssetToTimeline(asset)} title="Add to timeline (first free slot on a matching track)">
-              <Plus size={12} /> Add
-            </button>
+            <>
+              <button className="btn-primary flex-1 justify-center !py-1" onClick={() => editor.addAssetToTimeline(asset)} title="Add to timeline (first free slot on a matching track)">
+                <Plus size={12} /> Add
+              </button>
+              {asset.kind !== 'image' && (
+                <button
+                  className="btn-ghost !px-1.5"
+                  title="Generate 540p editing proxy (smoother preview; exports always use the original)"
+                  onClick={async () => {
+                    try {
+                      await api.generateProxy(asset.id);
+                      editor.toast('success', 'Proxy ready — preview will stream it automatically');
+                    } catch (err) {
+                      editor.toast('error', err instanceof Error ? err.message : 'Proxy failed');
+                    }
+                  }}
+                >
+                  ⚡
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

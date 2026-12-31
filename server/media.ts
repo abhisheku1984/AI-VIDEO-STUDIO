@@ -200,3 +200,15 @@ export async function generateWaveform(filePath: string, outPath: string, durati
 export async function fileExists(p: string): Promise<boolean> {
   return existsSync(p);
 }
+
+/** Generate a 540p editing proxy (preview streaming; renders always use the original). */
+export async function generateProxy(filePath: string, outPath: string): Promise<boolean> {
+  if (existsSync(outPath)) return true;
+  await mkdir(path.dirname(outPath), { recursive: true });
+  const result = await run(
+    FFMPEG_PATH,
+    ['-y', '-v', 'error', '-i', filePath, '-vf', "scale='min(960,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', outPath],
+    600_000,
+  );
+  return result.code === 0 && existsSync(outPath);
+}

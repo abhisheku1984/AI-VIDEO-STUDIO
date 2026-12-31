@@ -51,6 +51,56 @@ export interface TextStyle {
   align: 'left' | 'center' | 'right';
 }
 
+/** Speed factor: 1 = normal, 0.5 = half speed (slow-mo), 2 = double speed. */
+export const MIN_SPEED = 0.25;
+export const MAX_SPEED = 4;
+
+/** Per-clip visual corrections/effects (values normalised; planner maps to FFmpeg filters). */
+export interface ClipFilters {
+  /** −1..1 (FFmpeg eq.brightness) */
+  brightness?: number;
+  /** 0..3 (1 = neutral) */
+  contrast?: number;
+  /** 0..3 (1 = neutral) */
+  saturation?: number;
+  /** −1..1 (− cool, + warm; maps to colortemperature temperature ramp) */
+  temperature?: number;
+  /** 0..1 → gaussian blur sigma 0..20 */
+  blur?: number;
+  /** 0..1 → unsharp amount 0..2 */
+  sharpen?: number;
+  /** 0..1 → vignette strength */
+  vignette?: number;
+  /** 0..1 → film grain (noise alls) */
+  grain?: number;
+}
+
+export interface ClipAudioFx {
+  /** 0..1 → afftdn noise reduction amount (nr parameter 0..40dB) */
+  noiseReduction?: number;
+  /** dB gain −18..18 for three bands */
+  eqLow?: number;
+  eqMid?: number;
+  eqHigh?: number;
+  /** 0..1 → acompressor mix */
+  compressor?: number;
+  /** true → alimiter */
+  limiter?: boolean;
+  /** 0..1 → aecho wet mix */
+  reverb?: number;
+}
+
+/** Keyframe: timeline-relative seconds with optional animated properties (linear interp). */
+export interface Keyframe {
+  /** seconds relative to clip.start (0..duration) */
+  time: number;
+  x?: number;
+  y?: number;
+  volume?: number;
+  opacity?: number;
+}
+
+
 export type ClipType = 'video' | 'audio' | 'image' | 'text';
 
 export interface Clip {
@@ -74,6 +124,14 @@ export interface Clip {
   /** text clips */
   text?: string;
   textStyle?: TextStyle;
+  /** playback speed (1 = normal). Timeline duration × speed = source seconds consumed. */
+  speed: number;
+  /** visual corrections/effects */
+  filters?: ClipFilters;
+  /** audio processing chain (applies to any clip with audio) */
+  audioFx?: ClipAudioFx;
+  /** animation keyframes (timeline-relative to clip start) */
+  keyframes?: Keyframe[];
 }
 
 export interface Track {
@@ -83,6 +141,17 @@ export interface Track {
   locked: boolean;
   muted: boolean;
   hidden: boolean;
+}
+
+export type WatermarkPosition = 'tl' | 'tr' | 'bl' | 'br';
+
+export interface Watermark {
+  assetId: string;
+  position: WatermarkPosition;
+  /** 0..1 */
+  opacity: number;
+  /** relative to frame width, 0.05..0.6 */
+  scale: number;
 }
 
 export interface ProjectDocument {
@@ -97,6 +166,8 @@ export interface ProjectDocument {
   assets: MediaAsset[];
   tracks: Track[];
   clips: Clip[];
+  /** brand kit: persistent watermark applied on export (original media untouched) */
+  watermark?: Watermark;
 }
 
 export class TimelineError extends Error {
@@ -139,6 +210,40 @@ export const ASSET_KIND_FOR_TRACK: Record<TrackKind, AssetKind[]> = {
 export function clipEnd(clip: Clip): number {
   return clip.start + clip.duration;
 }
+
+/** Source seconds consumed by a clip (accounts for playback speed). */
+export function sourceSpan(clip: Clip): number {
+  return clip.duration * (clip.speed || 1);
+}
+
+/** Max timeline duration a clip can have from its current inPoint. */
+export function maxTimelineDuration(clip: Clip, asset: MediaAsset | undefined): number {
+  if (clip.type === 'text' || clip.type === 'image') return Number.POSITIVE_INFINITY;
+  if (!asset || asset.duration === undefined) return clip.duration;
+  return Math.max(0.05, (asset.duration - clip.inPoint) / (clip.speed || 1));
+}
+
+/**
+ * Linear interpolation of a keyframed property at local time t (seconds from clip start).
+ * Before first keyframe → first value; after last → last value; between → linear.
+ */
+export function keyframeValueAt(clip: Clip, localT: number, prop: 'x' | 'y' | 'volume' | 'opacity'): number | undefined {
+  const kfs = (clip.keyframes ?? []).filter((k) => k[prop] !== undefined).sort((a, b) => a.time - b.time);
+  if (kfs.length === 0) return undefined;
+  if (localT <= kfs[0].time) return kfs[0][prop];
+  const last = kfs[kfs.length - 1];
+  if (localT >= last.time) return last[prop];
+  for (let i = 0; i < kfs.length - 1; i += 1) {
+    const a = kfs[i];
+    const b = kfs[i + 1];
+    if (localT >= a.time && localT <= b.time) {
+      const f = b.time === a.time ? 0 : (localT - a.time) / (b.time - a.time);
+      return (a[prop] as number) * (1 - f) + (b[prop] as number) * f;
+    }
+  }
+  return last[prop];
+}
+
 
 export function docEnd(doc: ProjectDocument): number {
   return doc.clips.reduce((m, c) => Math.max(m, clipEnd(c)), 0);
@@ -212,6 +317,10 @@ export interface NewClipInput {
   volume?: number;
   fadeIn?: number;
   fadeOut?: number;
+  speed?: number;
+  filters?: ClipFilters;
+  audioFx?: ClipAudioFx;
+  keyframes?: Keyframe[];
 }
 
 export function addClip(doc: ProjectDocument, input: NewClipInput): Clip {
@@ -236,14 +345,15 @@ export function addClip(doc: ProjectDocument, input: NewClipInput): Clip {
   if (input.type !== 'text' && !asset) throw new TimelineError('Media clip requires an existing asset');
   if (input.type === 'text' && !input.text) throw new TimelineError('Text clip requires text');
 
+  const speed = Math.min(MAX_SPEED, Math.max(MIN_SPEED, input.speed ?? 1));
   const sourceDuration = assetSourceDuration(asset, input.type);
-  let duration = input.duration ?? (input.type === 'text' ? 4 : (asset?.duration ?? 0));
+  let duration = input.duration ?? (input.type === 'text' ? 4 : (asset?.duration ?? 0) / speed);
   let inPoint = Math.max(0, input.inPoint ?? 0);
   if (!Number.isFinite(duration) || duration <= 0) throw new TimelineError('Clip duration must be positive');
-  duration = Math.min(duration, Math.max(0.01, sourceDuration - inPoint));
+  duration = Math.min(duration, Math.max(0.01, (sourceDuration - inPoint) / speed));
   if (inPoint >= sourceDuration) {
     inPoint = 0;
-    duration = Math.min(duration, sourceDuration);
+    duration = Math.min(duration, sourceDuration / speed);
   }
   if (duration <= 0) throw new TimelineError('Not enough source media remaining for this clip');
 
@@ -259,6 +369,10 @@ export function addClip(doc: ProjectDocument, input: NewClipInput): Clip {
     volume: input.volume ?? 1,
     fadeIn: Math.max(0, input.fadeIn ?? 0),
     fadeOut: Math.max(0, input.fadeOut ?? 0),
+    speed,
+    ...(input.filters ? { filters: input.filters } : {}),
+    ...(input.audioFx ? { audioFx: input.audioFx } : {}),
+    ...(input.keyframes?.length ? { keyframes: input.keyframes } : {}),
     ...(input.type === 'text'
       ? { text: input.text, textStyle: { ...DEFAULT_TEXT_STYLE, ...(input.textStyle ?? {}) } }
       : {}),
@@ -308,39 +422,40 @@ export interface TrimResult {
   start: number;
 }
 
-/** Trim by edges. edge 'left'/'right' alters duration + inPoint within source bounds. */
+/** Trim by edges. edge 'left'/'right' alters duration + inPoint within source bounds (speed-aware). */
 export function trimClip(doc: ProjectDocument, clipId: string, edge: 'left' | 'right', delta: number): TrimResult {
   const clip = findClip(doc, clipId);
   if (!clip) throw new TimelineError(`Clip ${clipId} not found`);
   const asset = clip.assetId ? findAsset(doc, clip.assetId) : undefined;
   const sourceDuration = assetSourceDuration(asset, clip.type);
+  const speed = clip.speed || 1;
 
   if (edge === 'left') {
     let newStart = clip.start + delta;
     let newDuration = clip.duration - delta;
-    let newIn = clip.inPoint + delta;
+    let newIn = clip.inPoint + delta * speed;
     if (newDuration < 0.05) {
       // clamp: don't allow inverted trim
       const allowed = clip.duration - 0.05;
       newStart = clip.start + allowed;
       newDuration = 0.05;
-      newIn = clip.inPoint + allowed;
+      newIn = clip.inPoint + allowed * speed;
     }
     if (newStart < 0) {
       const shift = -newStart;
       newStart = 0;
       newDuration += shift;
-      newIn = Math.max(0, newIn - shift);
+      newIn = Math.max(0, newIn - shift * speed);
     }
     if (newIn < 0) {
       const shift = -newIn;
       newIn = 0;
-      newDuration += shift;
-      newStart = Math.max(0, newStart - shift);
+      newDuration += shift / speed;
+      newStart = Math.max(0, newStart - shift / speed);
     }
-    if (newIn + newDuration > sourceDuration) {
-      const over = newIn + newDuration - sourceDuration;
-      newDuration = Math.max(0.05, newDuration - over);
+    if (newIn + newDuration * speed > sourceDuration) {
+      const over = newIn + newDuration * speed - sourceDuration;
+      newDuration = Math.max(0.05, newDuration - over / speed);
     }
     const next = { ...clip, start: newStart, duration: newDuration, inPoint: newIn };
     assertNoOverlap(doc, next, clipId);
@@ -351,7 +466,7 @@ export function trimClip(doc: ProjectDocument, clipId: string, edge: 'left' | 'r
   // right edge
   let newDuration = clip.duration + delta;
   if (newDuration < 0.05) newDuration = 0.05;
-  const maxDuration = sourceDuration - clip.inPoint;
+  const maxDuration = (sourceDuration - clip.inPoint) / speed;
   newDuration = Math.min(newDuration, maxDuration);
   const next = { ...clip, duration: newDuration };
   assertNoOverlap(doc, next, clipId);
@@ -371,7 +486,7 @@ export function splitClipAt(doc: ProjectDocument, clipId: string, timelineTime: 
     id: makeId('c'),
     start: clip.start + offset,
     duration: clip.duration - offset,
-    inPoint: clip.inPoint + offset,
+    inPoint: clip.inPoint + offset * (clip.speed || 1),
     fadeIn: 0,
   };
   left.fadeOut = 0;
@@ -406,6 +521,9 @@ export interface ClipPropsPatch {
   text?: string;
   textStyle?: Partial<TextStyle>;
   speed?: number;
+  filters?: ClipFilters;
+  audioFx?: ClipAudioFx;
+  keyframes?: Keyframe[];
 }
 
 export function updateClipProps(doc: ProjectDocument, clipId: string, patch: ClipPropsPatch): void {
@@ -419,6 +537,20 @@ export function updateClipProps(doc: ProjectDocument, clipId: string, patch: Cli
   if (patch.textStyle && clip.type === 'text') {
     clip.textStyle = { ...(clip.textStyle ?? DEFAULT_TEXT_STYLE), ...patch.textStyle };
   }
+  if (patch.speed !== undefined && clip.type !== 'text' && clip.type !== 'image') {
+    const speed = Math.min(MAX_SPEED, Math.max(MIN_SPEED, patch.speed));
+    if (Number.isFinite(speed) && speed > 0) {
+      // keep source coverage legal: shorten timeline duration if the faster/slower pace overruns the source
+      const asset = clip.assetId ? findAsset(doc, clip.assetId) : undefined;
+      const sourceDuration = assetSourceDuration(asset, clip.type);
+      const maxDur = Math.max(0.05, (sourceDuration - clip.inPoint) / speed);
+      clip.speed = speed;
+      if (clip.duration > maxDur) clip.duration = maxDur;
+    }
+  }
+  if (patch.filters) clip.filters = { ...(clip.filters ?? {}), ...patch.filters };
+  if (patch.audioFx) clip.audioFx = { ...(clip.audioFx ?? {}), ...patch.audioFx };
+  if (patch.keyframes) clip.keyframes = patch.keyframes.filter((k) => Number.isFinite(k.time));
 }
 
 export function updateTrack(doc: ProjectDocument, trackId: string, patch: Partial<Pick<Track, 'locked' | 'muted' | 'hidden' | 'name'>>): void {
@@ -466,49 +598,62 @@ export function splitAllAt(doc: ProjectDocument, time: number): number {
   return count;
 }
 
-/** Remove a time range across all tracks (ripple delete of a range). */
+/** Remove a time range across all tracks (ripple delete; speed-aware; splits partially covered clips). */
 export function removeRange(doc: ProjectDocument, start: number, end: number): number {
   if (end <= start) throw new TimelineError('Invalid range');
   let removed = 0;
   for (const track of doc.tracks) {
     const clips = clipsOnTrack(doc, track.id);
+    const toAdd: Clip[] = [];
     for (const clip of clips) {
       const cEnd = clipEnd(clip);
-      if (cEnd <= start + 1e-6 || clip.start >= end - 1e-6) continue;
+      if (cEnd <= start + 1e-6 || clip.start >= end - 1e-6) continue; // untouched
       if (clip.start >= start - 1e-6 && cEnd <= end + 1e-6) {
         removeClip(doc, clip.id);
         removed += 1;
         continue;
       }
-      // partial overlap left side
-      if (clip.start < start) {
-        const trimClipRight = clip.duration - (end - clip.start);
-        if (trimClipRight > 0.02) {
-          clip.duration = trimClipRight;
-          clip.inPoint += end - clip.start;
-          removed += 1;
-        } else {
-          removeClip(doc, clip.id);
-          removed += 1;
-          continue;
-        }
-      } else {
-        // partial overlap right side
+      const speed = clip.speed || 1;
+      const leftDur = Math.max(0, start - clip.start);
+      const rightStart = Math.max(clip.start, end);
+      const rightDur = cEnd - rightStart;
+      if (leftDur > 0.02 && rightDur > 0.02) {
+        // range strictly inside the clip → keep both fragments, source continuity preserved
+        const leftClip = clip;
+        const originalIn = clip.inPoint;
+        leftClip.duration = leftDur;
+        leftClip.fadeOut = 0;
+        const rightClip: Clip = {
+          ...clip,
+          id: makeId('c'),
+          start: rightStart,
+          duration: rightDur,
+          inPoint: originalIn + (leftDur + (end - start)) * speed,
+          fadeIn: 0,
+        };
+        toAdd.push(rightClip);
+        removed += 1;
+      } else if (leftDur > 0.02) {
+        clip.duration = leftDur;
+        clip.fadeOut = 0;
+        removed += 1;
+      } else if (rightDur > 0.02) {
         const shift = end - clip.start;
-        clip.start = start;
-        clip.inPoint += shift;
-        clip.duration -= shift;
+        clip.start = rightStart;
+        clip.inPoint += shift * speed;
+        clip.duration = rightDur;
+        clip.fadeIn = 0;
+        removed += 1;
+      } else {
+        removeClip(doc, clip.id);
         removed += 1;
       }
-      void track;
     }
+    doc.clips.push(...toAdd);
     // ripple: close gaps created in this track
     let cursor = 0;
     for (const clip of clipsOnTrack(doc, track.id)) {
-      if (clip.start > cursor + 1e-6) {
-        const gap = clip.start - cursor;
-        clip.start -= gap;
-      }
+      if (clip.start > cursor + 1e-6) clip.start = cursor;
       cursor = clipEnd(clip);
     }
   }

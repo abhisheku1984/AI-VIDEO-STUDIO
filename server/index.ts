@@ -5,15 +5,18 @@
  */
 import express from 'express';
 import multer from 'multer';
-import { createReadStream, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './db.js';
-import { MediaProbeError, generateThumbnail, generateWaveform, probeMedia } from './media.js';
+import { MediaProbeError, generateThumbnail, generateWaveform, generateProxy, probeMedia } from './media.js';
 import { FFMPEG_PATH, FFPROBE_PATH, run } from './ffmpeg-bin.js';
-import { ExportRunner, planRender, RenderPlanError } from './render.js';
-import { buildSilencePlan, applyPlan, AIPlan } from './ai.js';
+import { ExportRunner, planRender, RenderPlanError, availableEncoders, resolveEncoder } from './render.js';
+import { buildSilencePlan, applyPlan, AIPlan, detectSilence } from './ai.js';
+import { getProviders, setProviders, transcribeAudio, ttsToFile, findFillerCues, ProviderError, AiProviders } from './providers.js';
+import { parseAssistantMessage } from './assistant.js';
+import { analyzeForShorts, detectSceneCuts } from './shorts.js';
 import { getPreset, EXPORT_PRESETS } from '../src/core/presets.js';
 import { parseSubtitles, toSrt, toVtt } from '../src/core/subtitles.js';
 import { createDocument, makeId, type MediaAsset, type ProjectDocument } from '../src/core/timeline.js';
@@ -59,7 +62,21 @@ function projectFilePath(id: string): string {
 
 function saveDoc(doc: ProjectDocument): void {
   doc.updatedAt = new Date().toISOString();
-  writeFileSync(projectFilePath(doc.id), JSON.stringify(doc), 'utf8');
+  const file = projectFilePath(doc.id);
+  // version history: keep last 20 distinct snapshots for recovery (Milestone 6)
+  if (existsSync(file)) {
+    const historyDir = path.join(DATA_DIR, 'history', doc.id);
+    mkdirSync(historyDir, { recursive: true });
+    const versions = existsSync(historyDir) ? readdirSync(historyDir).sort().reverse() : [];
+    const prev = versions.length ? readFileSync(path.join(historyDir, versions[0]), 'utf8') : '';
+    const next = readFileSync(file, 'utf8');
+    if (prev !== next) {
+      writeFileSync(path.join(historyDir, `${Date.now()}.json`), next, 'utf8');
+      const all = readdirSync(historyDir).sort().reverse();
+      for (const old of all.slice(20)) unlinkSync(path.join(historyDir, old));
+    }
+  }
+  writeFileSync(file, JSON.stringify(doc), 'utf8');
   store.upsertProject(doc);
   store.insertAssets(doc.id, doc.assets);
 }
@@ -271,7 +288,13 @@ app.get('/api/presets', (_req, res) => {
 });
 
 app.post('/api/projects/:id/export', async (req, res) => {
-  const { presetId, aspectOverride } = (req.body ?? {}) as { presetId?: string; aspectOverride?: { width: number; height: number } };
+  const { presetId, aspectOverride, cropMode, encoder, still } = (req.body ?? {}) as {
+    presetId?: string;
+    aspectOverride?: { width: number; height: number };
+    cropMode?: 'letterbox' | 'crop';
+    encoder?: string;
+    still?: { time: number; size?: { width: number; height: number } };
+  };
   const preset = getPreset(presetId ?? '');
   if (!preset) return res.status(400).json({ error: `Unknown preset ${presetId}` });
   let doc: ProjectDocument;
@@ -281,10 +304,11 @@ app.post('/api/projects/:id/export', async (req, res) => {
     return res.status(404).json({ error: err instanceof Error ? err.message : 'Not found' });
   }
   const effective = aspectOverride ? { ...preset, width: aspectOverride.width, height: aspectOverride.height } : preset;
+  const encoderId = await resolveEncoder(encoder);
   try {
-    const planned = await planRender(doc, effective);
+    const planned = await planRender(doc, effective, { cropMode, encoder: encoderId, still });
     const jobId = randomUUID();
-    const outputPath = path.join(EXPORTS_DIR, `${doc.name.replace(/[^\w\- ]+/g, '_')}_${effective.id}_${jobId.slice(0, 8)}.${effective.container}`);
+    const outputPath = options_still_output_path(doc, effective, jobId, still);
     store.createExport({
       id: jobId,
       project_id: doc.id,
@@ -326,6 +350,11 @@ function estimateSize(doc: ProjectDocument, preset: { videoBitrate?: number; aud
   const dur = Math.max(...doc.clips.map((c) => c.start + c.duration), 0);
   const rate = (preset.videoBitrate ?? 0) + (preset.audioBitrate ?? 0);
   return Math.round((rate / 8) * dur);
+}
+
+function options_still_output_path(doc: ProjectDocument, effective: { id: string; container: string }, jobId: string, still?: { time: number }): string {
+  const ext = still ? 'png' : effective.container;
+  return path.join(EXPORTS_DIR, `${doc.name.replace(/[^\w\- ]+/g, '_')}_${effective.id}_${jobId.slice(0, 8)}.${ext}`);
 }
 
 app.get('/api/export/jobs/:id', (req, res) => {
@@ -402,6 +431,279 @@ app.post('/api/ai/apply-plan', (req, res) => {
   const result = applyPlan(doc, plan);
   res.json({ doc: result.doc, applied: result.applied });
 });
+
+// ---------- AI providers (user-configured, local-first; nothing leaves the machine unconfigured) ----------
+app.get('/api/settings/ai', (req, res) => {
+  const providers = getProviders(store);
+  res.json({ asr: providers.asr ? { baseUrl: providers.asr.baseUrl, model: providers.asr.model, language: providers.asr.language, configured: true } : { configured: false }, tts: providers.tts ? { baseUrl: providers.tts.baseUrl, model: providers.tts.model, voice: providers.tts.voice, configured: true } : { configured: false } });
+});
+
+app.put('/api/settings/ai', (req, res) => {
+  const { asr, tts } = (req.body ?? {}) as { asr?: { baseUrl?: string; apiKey?: string; model?: string; language?: string } | null; tts?: { baseUrl?: string; apiKey?: string; model?: string; voice?: string; speed?: number } | null };
+  const current = getProviders(store);
+  const next: AiProviders = {
+    asr: asr === null ? undefined : asr ? { baseUrl: String(asr.baseUrl ?? ''), apiKey: asr.apiKey, model: String(asr.model ?? 'whisper-1'), language: asr.language } : current.asr,
+    tts: tts === null ? undefined : tts ? { baseUrl: String(tts.baseUrl ?? ''), apiKey: tts.apiKey, model: String(tts.model ?? 'tts-1'), voice: String(tts.voice ?? 'alloy'), speed: tts.speed } : current.tts,
+  };
+  setProviders(store, next);
+  res.json({ ok: true });
+});
+
+// ---------- transcription (any OpenAI-compatible ASR endpoint) ----------
+app.post('/api/ai/transcribe', async (req, res) => {
+  const { assetId, saveCuesToProject } = (req.body ?? {}) as { assetId?: string; saveCuesToProject?: string };
+  if (!assetId) return res.status(400).json({ error: 'Missing assetId' });
+  const { asr } = getProviders(store);
+  if (!asr?.baseUrl) {
+    return res.status(400).json({
+      error: 'No transcription provider configured. Add one in Settings → AI providers (any OpenAI-compatible endpoint works — cloud or a local whisper.cpp/faster-whisper server). Nothing is uploaded until a provider is configured and you run this command.',
+    });
+  }
+  const asset = findAssetGlobal(assetId);
+  if (!asset) return res.status(404).json({ error: 'Unknown asset' });
+  const abs = absFromStored(asset.storedPath);
+  if (!existsSync(abs)) return res.status(404).json({ error: 'Media file missing on disk' });
+  try {
+    const transcript = await transcribeAudio(abs, asset.fileName, asr);
+    const fillers = findFillerCues(transcript.cues);
+    let cuesSaved = false;
+    if (saveCuesToProject && transcript.cues.length) {
+      try {
+        const doc = loadDoc(saveCuesToProject);
+        doc.assets.push(asset);
+        const textTrack = doc.tracks.find((t) => t.kind === 'text') ?? createDocument('tmp').tracks[0];
+        void textTrack;
+        const { createTrack } = await import('../src/core/timeline.js');
+        const track = createTrack(doc, 'text', `Captions ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+        const { addClip } = await import('../src/core/timeline.js');
+        for (const cue of transcript.cues) {
+          addClip(doc, { trackId: track.id, type: 'text', text: cue.text, start: cue.start, duration: Math.max(0.3, cue.end - cue.start) });
+        }
+        saveDoc(doc);
+        cuesSaved = true;
+      } catch (err) {
+        return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save captions to project' });
+      }
+    }
+    res.json({ text: transcript.text, language: transcript.language, cues: transcript.cues, words: transcript.words ?? [], fillerCues: fillers, cuesSaved });
+  } catch (err) {
+    if (err instanceof ProviderError) return res.status(502).json({ error: err.userMessage, detail: err.message });
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Transcription failed' });
+  }
+});
+
+// ---------- text-to-speech narration (any OpenAI-compatible TTS endpoint) ----------
+app.post('/api/ai/tts', async (req, res) => {
+  const { text } = (req.body ?? {}) as { text?: string };
+  if (!text?.trim()) return res.status(400).json({ error: 'Missing text' });
+  const { tts } = getProviders(store);
+  if (!tts?.baseUrl) {
+    return res.status(400).json({ error: 'No TTS provider configured. Add one in Settings → AI providers (e.g. a local openedai-speech server or a cloud endpoint).' });
+  }
+  try {
+    const asset = await ttsToFile(text.trim(), tts, MEDIA_DIR);
+    res.json({ asset });
+  } catch (err) {
+    if (err instanceof ProviderError) return res.status(502).json({ error: err.userMessage, detail: err.message });
+    res.status(500).json({ error: err instanceof Error ? err.message : 'TTS failed' });
+  }
+});
+
+// ---------- conversational assistant (local rule-based intent parser) ----------
+app.post('/api/ai/assistant', (req, res) => {
+  const { message } = (req.body ?? {}) as { message?: string };
+  if (!message) return res.status(400).json({ error: 'Missing message' });
+  res.json(parseAssistantMessage(message));
+});
+
+// ---------- long-to-short analysis (local heuristics) ----------
+app.post('/api/ai/shorts', async (req, res) => {
+  const { assetId, targetCount } = (req.body ?? {}) as { assetId?: string; targetCount?: number };
+  if (!assetId) return res.status(400).json({ error: 'Missing assetId' });
+  const asset = findAssetGlobal(assetId);
+  if (!asset || asset.duration === undefined) return res.status(404).json({ error: 'Unknown asset or no duration' });
+  const abs = absFromStored(asset.storedPath);
+  if (!existsSync(abs)) return res.status(404).json({ error: 'Media file missing on disk' });
+  try {
+    const result = await analyzeForShorts(abs, asset.duration, Math.min(8, Math.max(1, targetCount ?? 3)));
+    res.json({
+      assetId,
+      proposals: result.proposals,
+      sceneCount: result.scenes.length,
+      notice: 'Heuristic local analysis (speech density + scene changes) — review and edit before exporting.',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Shorts analysis failed' });
+  }
+});
+
+// ---------- scene detection (b-roll insertion points) ----------
+app.post('/api/ai/scenes', async (req, res) => {
+  const { assetId, threshold } = (req.body ?? {}) as { assetId?: string; threshold?: number };
+  if (!assetId) return res.status(400).json({ error: 'Missing assetId' });
+  const asset = findAssetGlobal(assetId);
+  if (!asset || asset.duration === undefined) return res.status(404).json({ error: 'Unknown asset or no duration' });
+  const abs = absFromStored(asset.storedPath);
+  try {
+    const scenes = await detectSceneCuts(abs, asset.duration, threshold ?? 0.3);
+    res.json({ assetId, sceneTimes: scenes, count: scenes.length });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Scene detection failed' });
+  }
+});
+
+// ---------- proxies (performance: preview uses proxies, renders always use originals) ----------
+app.post('/api/media/:id/proxy', async (req, res) => {
+  const asset = findAssetGlobal(String(req.params.id));
+  if (!asset) return res.status(404).json({ error: 'Unknown asset' });
+  if (asset.kind === 'image') return res.status(400).json({ error: 'Images do not need proxies' });
+  const abs = absFromStored(asset.storedPath);
+  if (!existsSync(abs)) return res.status(404).json({ error: 'Media file missing on disk' });
+  const proxyPath = path.join(CACHE_DIR, 'proxies', `${asset.id}.mp4`);
+  const ok = await generateProxy(abs, proxyPath);
+  if (!ok) return res.status(500).json({ error: 'Proxy generation failed' });
+  res.json({ ok: true, proxyReady: true });
+});
+
+app.get('/api/media/:id/proxy', (req, res) => {
+  const proxyPath = path.join(CACHE_DIR, 'proxies', `${String(req.params.id)}.mp4`);
+  if (!existsSync(proxyPath)) return res.status(404).end();
+  res.setHeader('Content-Type', 'video/mp4');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.sendFile(proxyPath);
+});
+
+// ---------- templates (save current project as reusable template) ----------
+app.get('/api/templates', (_req, res) => {
+  const dir = path.join(DATA_DIR, 'templates');
+  mkdirSync(dir, { recursive: true });
+  const files = readdirSync(dir).filter((f) => f.endsWith('.json'));
+  const templates = files.map((f) => {
+    try {
+      const j = JSON.parse(readFileSync(path.join(dir, f), 'utf8')) as { id?: string; name?: string; width?: number; height?: number; fps?: number; savedAt?: string };
+      return { id: f.replace(/\.json$/, ''), name: j.name ?? f, width: j.width, height: j.height, fps: j.fps, savedAt: j.savedAt };
+    } catch {
+      return { id: f.replace(/\.json$/, ''), name: f };
+    }
+  });
+  res.json(templates);
+});
+
+app.post('/api/templates', (req, res) => {
+  const { doc } = req.body as { doc?: ProjectDocument };
+  if (!doc) return res.status(400).json({ error: 'Missing doc' });
+  const dir = path.join(DATA_DIR, 'templates');
+  mkdirSync(dir, { recursive: true });
+  const id = makeId('tpl');
+  const payload = { ...JSON.parse(JSON.stringify(doc)), id, name: `${doc.name} template`, savedAt: new Date().toISOString(), clips: doc.clips };
+  writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(payload), 'utf8');
+  res.json({ ok: true, id });
+});
+
+app.post('/api/projects/from-template', (req, res) => {
+  const { templateId, name } = (req.body ?? {}) as { templateId?: string; name?: string };
+  if (!templateId) return res.status(400).json({ error: 'Missing templateId' });
+  const file = path.join(DATA_DIR, 'templates', `${templateId}.json`);
+  if (!existsSync(file)) return res.status(404).json({ error: 'Template not found' });
+  const template = JSON.parse(readFileSync(file, 'utf8')) as ProjectDocument & { savedAt?: string };
+  const doc: ProjectDocument = JSON.parse(JSON.stringify(template));
+  doc.id = makeId('p');
+  if (name) doc.name = name;
+  doc.createdAt = new Date().toISOString();
+  doc.updatedAt = doc.createdAt;
+  saveDoc(doc);
+  res.json(doc);
+});
+
+// ---------- brand kit (watermark applied on export; profile stored per project doc) ----------
+app.put('/api/projects/:id/watermark', (req, res) => {
+  try {
+    const doc = loadDoc(req.params.id);
+    const wm = (req.body ?? {}).watermark as ProjectDocument['watermark'] | null;
+    doc.watermark = wm ?? undefined;
+    saveDoc(doc);
+    res.json({ ok: true, watermark: doc.watermark ?? null });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to set watermark' });
+  }
+});
+
+// ---------- version history (recovery, Milestone 6) ----------
+app.get('/api/projects/:id/versions', (req, res) => {
+  const dir = path.join(DATA_DIR, 'history', String(req.params.id));
+  if (!existsSync(dir)) return res.json([]);
+  const files = readdirSync(dir).filter((f) => f.endsWith('.json')).sort().reverse();
+  const versions = files.map((f) => {
+    const full = path.join(dir, f);
+    const st = statSync(full);
+    let clipCount = -1;
+    try {
+      clipCount = (JSON.parse(readFileSync(full, 'utf8')) as { clips?: unknown[] }).clips?.length ?? -1;
+    } catch { /* corrupt snapshot */ }
+    return { id: f.replace(/\.json$/, ''), sizeBytes: st.size, savedAt: new Date(Number(f.replace(/\.json$/, ''))).toISOString(), clipCount };
+  });
+  res.json(versions);
+});
+
+app.post('/api/projects/:id/restore', (req, res) => {
+  const { versionId } = (req.body ?? {}) as { versionId?: string };
+  if (!versionId) return res.status(400).json({ error: 'Missing versionId' });
+  const file = path.join(DATA_DIR, 'history', String(req.params.id), `${versionId}.json`);
+  if (!existsSync(file)) return res.status(404).json({ error: 'Version not found' });
+  try {
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as ProjectDocument;
+    saveDoc(doc);
+    res.json(doc);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Restore failed' });
+  }
+});
+
+// ---------- thumbnail designer (still-frame export from the composition) ----------
+app.post('/api/projects/:id/thumbnail', async (req, res) => {
+  const { time, width, height } = (req.body ?? {}) as { time?: number; width?: number; height?: number };
+  let doc: ProjectDocument;
+  try {
+    doc = loadDoc(req.params.id);
+  } catch (err) {
+    return res.status(404).json({ error: err instanceof Error ? err.message : 'Not found' });
+  }
+  const preset = getPreset('youtube_1080p')!;
+  const size = { width: width ?? 1280, height: height ?? 720 };
+  try {
+    const planned = await planRender(doc, { ...preset, width: size.width, height: size.height }, { still: { time: Math.max(0, time ?? 0), size } });
+    const jobId = randomUUID();
+    const outPath = path.join(DATA_DIR, 'cache', 'project-thumbs', `${doc.id}_${jobId.slice(0, 8)}.png`);
+    mkdirSync(path.dirname(outPath), { recursive: true });
+    const result = await run(FFMPEG_PATH, [...planned.args, outPath], 300_000);
+    if (result.code !== 0 || !existsSync(outPath)) {
+      return res.status(500).json({ error: 'Thumbnail render failed', detail: result.stderr.slice(-400) });
+    }
+    res.json({ ok: true, url: `/api/project-thumbnails/${path.basename(outPath)}` });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Thumbnail failed' });
+  }
+});
+
+app.get('/api/project-thumbnails/:file', (req, res) => {
+  const safe = path.basename(String(req.params.file));
+  const p = path.join(DATA_DIR, 'cache', 'project-thumbs', safe);
+  if (!existsSync(p)) return res.status(404).end();
+  res.setHeader('Content-Type', 'image/png');
+  res.sendFile(p);
+});
+
+// ---------- hardware encoder detection (honest availability reporting) ----------
+app.get('/api/system/encoders', async (_req, res) => {
+  const encoders = await availableEncoders();
+  const interesting = ['libx264', 'libx265', 'libvpx-vp9', 'h264_nvenc', 'hevc_nvenc', 'h264_qsv', 'h264_amf', 'h264_videotoolbox', 'gif'];
+  res.json({
+    available: interesting.filter((e) => encoders.includes(e)),
+    hardware: ['h264_nvenc', 'hevc_nvenc', 'h264_qsv', 'h264_amf', 'h264_videotoolbox'].filter((e) => encoders.includes(e)),
+    note: 'Hardware encoders appear here only when your machine + FFmpeg build support them. Software encoders always work.',
+  });
+});
+
 
 // ---------- production static ----------
 const webDist = path.join(ROOT, 'web', 'dist');

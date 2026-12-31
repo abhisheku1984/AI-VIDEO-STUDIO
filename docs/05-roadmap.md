@@ -15,48 +15,55 @@ exists (brief §21–23); every milestone lists its verification evidence.
 - Verification: `npm test` (unit: timeline ops, history, serializers, subtitle codec; integration:
   end-to-end project round-trip + real FFmpeg export of a generated clip asserting duration/streams)
 
-## Milestone 2 — Professional editor
-- [ ] Transitions (fade/cross dissolve/wipe/slide/zoom/push) — FFmpeg `xfade` + preview shaders
-- [ ] Effects stack per clip (blur, sharpen, glow, vignette, grain, chromatic aberration) with
-      editable parameters
-- [ ] Keyframes: position/scale/rotation/opacity/volume with curve editor
-- [ ] Colour grading: exposure/contrast/saturation/temperature/wheels + LUT import (`lut3d` filter)
-- [ ] Audio studio: EQ (`equalizer`), compressor (`acompressor`), limiter (`alimiter`), reverb
-      (`aecho/areverb`), ducking (`sidechaincompress`), noise reduction (`afftdn`), voice enhance
-      (`highpass/lowpass + acompressor + loudnorm`)
-- [ ] Proxy editing (half-res proxies + toggles), background render queue
+## Milestone 2 — Professional editor (core shipped 2026-12-31)
+- [x] Speed 0.25–4× with source-bounded trims + setpts/atempo export + playbackRate preview
+- [x] Effects stack per clip: blur (gblur), sharpen (unsharp), vignette, film grain (noise),
+      colour grading (eq + colorbalance temperature) with editable parameters
+- [x] Keyframes: position (overlay expressions) + volume (volume automation) — preview + export
+- [x] Audio studio: EQ, compressor, limiter, reverb, noise reduction (afftdn) per clip
+- [x] Proxy editing (540p proxies + endpoint); centre-crop mode for aspect re-targeting
+- [ ] Transitions (fade/cross dissolve/wipe/slide/zoom/push) — next up
+      (bundled FFmpeg lacks `xfade`; plan: fade-based compositing or newer FFmpeg build)
+- [ ] LUT import (lut3d filter available, UI pending); scale/rotation keyframes
 - Verification: reference-frame harness (export frame vs preview snapshot), audio filter A/B tests
 
-## Milestone 3 — AI editor
-- [ ] Local silence detection (`silencedetect`) → remove-pauses plan with preview of resulting
-      timeline; filler-word removal requires transcription (labelled)
-- [ ] Speech-to-text: local whisper.cpp/ONNX integration + OpenAI-compatible cloud endpoint option
-      (user credentials, explicit consent dialog); word-level timestamps → animated captions
-- [ ] Conversational assistant v1: maps free-text requests onto the plan IR (local rules first;
-      optional LLM provider for intent parsing, disclosed)
-- [ ] Long-to-short v1: scene-cut detection + ranked segments → 9:16 crops with captions
+## Milestone 3 — AI editor (core shipped 2026-12-31)
+- [x] Local silence detection → remove-pauses plan; jump-cut preset (0.3s)
+- [x] Speech-to-text via any OpenAI-compatible endpoint (cloud or local whisper server); user
+      credentials stored locally; segments + word timestamps; captions saved as restyleable track
+- [x] Filler-word removal (whole-cue detection, EN + HI lists) with one-undo-step apply
+- [x] Conversational assistant v1: deterministic local intent parser → concrete actions;
+      honest no-ops for unsupported requests (optional LLM intent parsing later, same IR)
+- [ ] Animated caption styles (karaoke/highlight) — captions exist, styling next
+- [ ] Hindi ASR quality pass with dedicated EN+HI test set (provider-dependent)
 - Verification: end-to-end on sample footage with speech (EN + HI test files); plans are reviewed,
   applied atomically, and fully undoable
 
-## Milestone 4 — AI creator
-- [ ] Script-to-video: outline → scenes → narration (TTS provider or local Piper) → stock/B-roll
-      suggestions → assembled timeline
-- [ ] Voice studio: TTS integration, speed/pitch, voice-over recording, sync to timeline
+## Milestone 4 — AI creator (core shipped 2026-12-31)
+- [x] Voice-over recording (MediaRecorder → asset → playhead placement)
+- [x] AI narration via any OpenAI-compatible TTS endpoint → audio asset on timeline
+- [x] Long-to-short v1: speech-density × scene-activity ranking → 15–55s proposals →
+      9:16 centre-crop exports with watermark support
+- [x] Scene detection (b-roll insertion points) + honest heuristic labelling
+- [ ] Script-to-video assembly (outline → scenes → narration → timeline)
 - [ ] Generative B-roll / text-to-video via configurable external services (opt-in, disclosed)
 - Verification: generate a ≥30s narrated explainer from a script, fully offline except optional TTS
 
-## Milestone 5 — Social media studio
-- [ ] Brand kit (logos, watermarks, colours, fonts, intros/outros) with multiple profiles
-- [ ] Templates (parameterised project presets) + publishing packs (per-platform export bundles)
-- [ ] Aspect-ratio re-targeting without destroying the original composition (safe-area aware)
-- [ ] Thumbnail designer, title/description suggestions (local heuristics; optional LLM)
+## Milestone 5 — Social media studio (core shipped 2026-12-31)
+- [x] Brand kit: watermark overlay (logo, corner, opacity, scale) applied on every export
+- [x] Templates: save project as template / create projects from templates
+- [x] Publishing packs: sequential multi-preset exports from one composition
+- [x] Aspect-ratio re-targeting (letterbox + centre-crop) without touching the original
+- [x] Thumbnail designer: still-frame render from the composition → PNG download
+- [ ] Multiple brand profiles; intro/outro slots; title/description suggestions
 - Verification: one project → YouTube/Shorts/Reels/LinkedIn/Facebook export bundle
 
-## Milestone 6 — Professional release
-- [ ] Tauri desktop shell (server as sidecar), Windows installer (NSIS/MSI), FFmpeg sidecar + licence
-      notices, source-offer compliance
-- [ ] Performance: proxies, hardware encoder detection (NVENC/QSV/AMF), memory budgets, lazy loading
-- [ ] Crash recovery, version history, project backup/restore, media relinking wizard
+## Milestone 6 — Professional release (foundations shipped 2026-12-31)
+- [x] Version history (20 snapshots/project) + restore; media relinking; export error capture
+- [x] Proxy generation pipeline; honest hardware-encoder detection endpoint
+- [x] Finished-job grace window in the runner (UI polling safety)
+- [ ] Tauri desktop shell (server as sidecar), Windows installer (NSIS/MSI), FFmpeg licence notices
+- [ ] Hardware encoders on Windows (NVENC/QSV/AMF) — detection is ready and truthful
 - [ ] Full test pass of brief §21's 18 mandatory workflows on Windows 10/11 hardware
 - Verification: installer smoke-test on a clean Windows VM; recovery drill (kill during export)
 

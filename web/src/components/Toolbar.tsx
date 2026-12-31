@@ -3,12 +3,12 @@
  * Every button performs a real action.
  */
 import React, { useRef } from 'react';
-import { Download, FilePlus2, FolderOpen, Info, Redo2, Save, Settings, Sparkles, Undo2, Upload } from 'lucide-react';
+import { Download, FilePlus2, FolderOpen, Info, Redo2, Save, Settings, Sparkles, Undo2, Upload, Wrench } from 'lucide-react';
 import { useEditor } from '../store';
 import { api } from '../api';
 
 export default function Toolbar({
-  onNewProject, onOpenProjects, onExport, onOpenAi, onOpenSettings, onOpenAbout, onOpenSubtitles,
+  onNewProject, onOpenProjects, onExport, onOpenAi, onOpenSettings, onOpenAbout, onOpenSubtitles, onOpenTools,
 }: {
   onNewProject: () => void;
   onOpenProjects: () => void;
@@ -17,6 +17,7 @@ export default function Toolbar({
   onOpenSettings: () => void;
   onOpenAbout: () => void;
   onOpenSubtitles: () => void;
+  onOpenTools: (tab?: 'voice' | 'templates' | 'brand' | 'shorts' | 'publish' | 'thumb' | 'versions') => void;
 }) {
   const editor = useEditor();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -81,6 +82,9 @@ export default function Toolbar({
       <input ref={fileRef} type="file" multiple hidden accept="video/*,audio/*,image/*,.mkv,.flac,.opus,.m4a,.m4v,.ts,.mts" onChange={(e) => void importFiles(e.target.files)} />
       <button className="btn-ghost" onClick={onOpenSubtitles} disabled={!doc} title="Subtitles: import SRT/VTT or export">
         Captions
+      </button>
+      <button className="btn-ghost" onClick={() => onOpenTools('voice')} disabled={!doc} title="Studio tools: voice-over, templates, brand, shorts, publish pack, thumbnails, history">
+        <Wrench size={14} /> Tools
       </button>
       <div className="flex-1" />
       {doc && (

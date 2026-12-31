@@ -4,21 +4,36 @@
  *
  * Filtergraph recipes validated empirically against the bundled FFmpeg build:
  *  - video compositing: color base + per-clip scale/pad + setpts shift + overlay(enable,eof_action=pass)
+ *  - speed: setpts=(PTS-STARTPTS)/speed+start/TB (video), atempo chain (audio)
+ *  - visual filters: eq / colortemperature / gblur / unsharp / vignette / noise
+ *  - audio FX: afftdn / equalizer / acompressor / alimiter / aecho
+ *  - keyframes: overlay x/y expressions (piecewise linear in t), volume eval=frame expressions
  *  - audio mixing: per-clip aformat/volume/afade/adelay + apad(whole_len) + amix(weights) + gain compensate
+ *  - watermark: looped image overlay at a corner with opacity
+ *  - still frames: trim=start=T + frames:v 1 (thumbnail export)
  */
 import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { FFMPEG_PATH } from './ffmpeg-bin.js';
-import { clipEnd, docEnd, type Clip, type ProjectDocument } from '../src/core/timeline.js';
+import { FFMPEG_PATH, run } from './ffmpeg-bin.js';
+import { clipEnd, docEnd, type Clip, type Keyframe, type ProjectDocument } from '../src/core/timeline.js';
 import type { ExportPreset } from '../src/core/presets.js';
 
 export interface PlannedRender {
   args: string[];
   totalDuration: number;
   textFiles: string[]; // temp textfiles for drawtext (cleaned up after run)
+}
+
+export interface RenderOptions {
+  /** thumbnail export: single composited frame at this timeline time */
+  still?: { time: number; size?: { width: number; height: number } };
+  /** 'letterbox' (default) or 'crop' (centre-crop to fill — used for shorts reframing) */
+  cropMode?: 'letterbox' | 'crop';
+  /** encoder id (e.g. h264_nvenc) if available; falls back to libx264 */
+  encoder?: string;
 }
 
 export class RenderPlanError extends Error {
@@ -63,23 +78,114 @@ function readCustomFont(): string | null {
 }
 
 function colorToFfmpeg(hex: string): string {
-  // #rrggbb -> 0xrrggbb; 'transparent' -> black@0
   if (!hex || hex === 'transparent') return 'black@0';
   const m = hex.trim().match(/^#?([0-9a-fA-F]{6})$/);
   if (!m) return 'white';
   return `0x${m[1]}`;
 }
 
-export async function planRender(doc: ProjectDocument, preset: ExportPreset): Promise<PlannedRender> {
+// ---------- expression builders (exported for tests) ----------
+
+/**
+ * Piecewise-linear FFmpeg expression for a keyframed property.
+ * Values are returned in property units (fractions of main_w/main_h for x/y, absolute gain for volume).
+ * Commas are inside quoted values, so raw commas are safe here.
+ */
+export function buildKeyframeExpr(kfs: Keyframe[], prop: 'x' | 'y' | 'volume', base: number, offset: number): string | null {
+  const points = kfs
+    .filter((k) => k[prop] !== undefined)
+    .map((k) => ({ t: offset + k.time, v: k[prop] as number }))
+    .sort((a, b) => a.t - b.t);
+  if (points.length === 0) return null;
+  if (points.length === 1 || points[0].t >= points[points.length - 1].t) {
+    return `${(points[0].v * base).toFixed(5)}`;
+  }
+  const seg = (i: number): string => {
+    const a = points[i];
+    const b = points[i + 1];
+    const value = `(${(a.v * base).toFixed(5)}+(${(b.v * base).toFixed(5)}-${(a.v * base).toFixed(5)})*(t-${a.t.toFixed(3)})/${(b.t - a.t).toFixed(3)})`;
+    if (i + 2 >= points.length) return value;
+    // plain commas: consumers wrap this expression in single quotes (quoted filter values)
+    return `if(lt(t,${b.t.toFixed(3)}),${value},${seg(i + 1)})`;
+  };
+  return seg(0);
+}
+
+/** Visual filter chain for a clip (validated filter set of the bundled FFmpeg). */
+export function buildVisualFilters(clip: Clip): string[] {
+  const f = clip.filters ?? {};
+  const chain: string[] = [];
+  const eq: string[] = [];
+  if (f.brightness !== undefined && f.brightness !== 0) eq.push(`brightness=${Math.min(1, Math.max(-1, f.brightness)).toFixed(3)}`);
+  if (f.contrast !== undefined && f.contrast !== 1) eq.push(`contrast=${Math.min(3, Math.max(0, f.contrast)).toFixed(3)}`);
+  if (f.saturation !== undefined && f.saturation !== 1) eq.push(`saturation=${Math.min(3, Math.max(0, f.saturation)).toFixed(3)}`);
+  if (eq.length) chain.push(`eq=${eq.join(':')}`);
+  if (f.temperature !== undefined && f.temperature !== 0) {
+    // colour temperature via channel balance (warm → +red −blue; cool → the inverse)
+    const t = Math.min(1, Math.max(-1, f.temperature));
+    chain.push(`colorbalance=rs=${(t * 0.3).toFixed(3)}:bs=${(-t * 0.3).toFixed(3)}`);
+  }
+  if (f.blur !== undefined && f.blur > 0) chain.push(`gblur=sigma=${(f.blur * 20).toFixed(2)}`);
+  if (f.sharpen !== undefined && f.sharpen > 0) chain.push(`unsharp=5:5:${(f.sharpen * 2).toFixed(2)}:5:5:0.0`);
+  if (f.vignette !== undefined && f.vignette > 0) chain.push(`vignette=angle=PI/${Math.max(1.2, 5 - f.vignette * 3.5).toFixed(2)}`);
+  if (f.grain !== undefined && f.grain > 0) chain.push(`noise=alls=${Math.round(f.grain * 30)}:allf=t`);
+  return chain;
+}
+
+/** Audio FX chain for a clip (applied after speed, before volume/fades). */
+export function buildAudioFx(clip: Clip): string[] {
+  const fx = clip.audioFx ?? {};
+  const chain: string[] = [];
+  if (fx.noiseReduction !== undefined && fx.noiseReduction > 0) {
+    chain.push(`afftdn=nr=${Math.round(fx.noiseReduction * 40)}:nf=-30`);
+  }
+  const bands: Array<[string, number | undefined, number]> = [
+    ['low', fx.eqLow, 150],
+    ['mid', fx.eqMid, 1200],
+    ['high', fx.eqHigh, 6000],
+  ];
+  for (const [name, gain, freq] of bands) {
+    if (gain !== undefined && gain !== 0) {
+      chain.push(`equalizer=f=${freq}:width_type=o:w=1:g=${Math.min(18, Math.max(-18, gain)).toFixed(1)}`);
+    }
+    void name;
+  }
+  if (fx.compressor !== undefined && fx.compressor > 0) {
+    chain.push(`acompressor=threshold=0.08:ratio=4:attack=20:release=250:makeup=1:mix=${Math.min(1, fx.compressor).toFixed(2)}`);
+  }
+  if (fx.reverb !== undefined && fx.reverb > 0) {
+    chain.push(`aecho=0.8:0.9:${(40 + fx.reverb * 120).toFixed(0)}:${(fx.reverb * 0.5).toFixed(2)}`);
+  }
+  if (fx.limiter) chain.push('alimiter=limit=0.95');
+  return chain;
+}
+
+/** atempo chain factors for a speed factor (each instance supports 0.5..2). */
+export function atempoChain(speed: number): number[] {
+  const factors: number[] = [];
+  let v = speed;
+  while (v > 2 + 1e-6) {
+    factors.push(2);
+    v /= 2;
+  }
+  while (v < 0.5 - 1e-6) {
+    factors.push(0.5);
+    v *= 2;
+  }
+  if (factors.length === 0 || Math.abs(v - 1) > 1e-6) factors.push(Number(v.toFixed(4)));
+  return factors.filter((f) => Math.abs(f - 1) > 1e-6);
+}
+
+export async function planRender(doc: ProjectDocument, preset: ExportPreset, options: RenderOptions = {}): Promise<PlannedRender> {
   const total = docEnd(doc);
   if (total <= 0) throw new RenderPlanError('Timeline is empty — add clips before exporting');
 
-  const W = preset.width > 0 ? preset.width : doc.width;
-  const H = preset.height > 0 ? preset.height : doc.height;
+  const W = options.still?.size?.width ?? (preset.width > 0 ? preset.width : doc.width);
+  const H = options.still?.size?.height ?? (preset.height > 0 ? preset.height : doc.height);
   const fps = preset.fps > 0 ? preset.fps : doc.fps;
   const isAudioOnly = preset.videoCodec === 'none' && preset.container !== 'gif';
   const isGif = preset.container === 'gif';
-  let finalVideoLabel = 'base0';
+  const crop = options.cropMode === 'crop';
 
   const args: string[] = ['-y', '-v', 'error', '-progress', 'pipe:1'];
   const textFiles: string[] = [];
@@ -87,7 +193,8 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
   const audioLabels: string[] = [];
   let inputIdx = 0;
   const SR = 48000;
-  const totalSamples = Math.ceil(total * SR);
+  const outTotal = options.still ? Math.min(total, options.still.time + 1 / Math.max(1, fps)) : total;
+  const totalSamples = Math.ceil(outTotal * SR);
 
   const videoClips: Clip[] = [];
   const audioCapable: Clip[] = [];
@@ -104,13 +211,27 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
   }
   videoClips.sort((a, b) => (trackOrder.get(a.trackId) ?? 0) - (trackOrder.get(b.trackId) ?? 0) || a.start - b.start);
 
+  const fitChain = (W: number, H: number): string =>
+    crop
+      ? `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}:(iw-ow)/2:(ih-oh)/2`
+      : `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2`;
+
   // ---------- audio graph ----------
   const audioChainFor = (clip: Clip, label: string, idx: number): string => {
     const asset = doc.assets.find((a) => a.id === clip.assetId);
     if (!asset || !asset.hasAudio) return '';
+    const speed = clip.speed || 1;
     const delayMs = Math.round(clip.start * 1000);
     const chain: string[] = ['aformat=sample_rates=48000:channel_layouts=stereo'];
-    if (clip.volume !== 1) chain.push(`volume=${clip.volume.toFixed(4)}`);
+    for (const f of atempoChain(speed)) chain.push(`atempo=${f}`);
+    const fx = buildAudioFx(clip);
+    chain.push(...fx);
+    if (clip.keyframes?.some((k) => k.volume !== undefined)) {
+      const expr = buildKeyframeExpr(clip.keyframes, 'volume', Math.min(2, Math.max(0, clip.volume)), clip.start);
+      if (expr) chain.push(`volume=eval=frame:volume='${expr}'`);
+    } else if (clip.volume !== 1) {
+      chain.push(`volume=${clip.volume.toFixed(4)}`);
+    }
     if (clip.fadeIn > 0) chain.push(`afade=t=in:st=0:d=${clip.fadeIn.toFixed(3)}`);
     if (clip.fadeOut > 0) chain.push(`afade=t=out:st=${Math.max(0, clip.duration - clip.fadeOut).toFixed(3)}:d=${clip.fadeOut.toFixed(3)}`);
     chain.push(`adelay=${delayMs}|${delayMs}`);
@@ -119,8 +240,9 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
   };
 
   // base silent track as first audio input (keeps duration bound and constant amix weights)
-  if (!isGif) {
-    args.push('-f', 'lavfi', '-t', total.toFixed(3), '-i', `anullsrc=r=${SR}:cl=stereo`);
+  // still frames skip the audio graph entirely (no audio output is mapped)
+  if (!isGif && !options.still) {
+    args.push('-f', 'lavfi', '-t', outTotal.toFixed(3), '-i', `anullsrc=r=${SR}:cl=stereo`);
     const baseIdx = inputIdx;
     inputIdx += 1;
     graphParts.push(`[${baseIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_len=${totalSamples}[a0]`);
@@ -129,7 +251,8 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
       for (const clip of videoClips) {
         const asset = doc.assets.find((a) => a.id === clip.assetId);
         if (!asset?.hasAudio || clip.volume <= 0) continue;
-        args.push('-ss', clip.inPoint.toFixed(3), '-t', clip.duration.toFixed(3), '-i', asset.storedPath);
+        // speed-aware source read: consume duration*speed source seconds
+        args.push('-ss', clip.inPoint.toFixed(3), '-t', (clip.duration * (clip.speed || 1)).toFixed(3), '-i', asset.storedPath);
         const part = audioChainFor(clip, `av${inputIdx}`, inputIdx);
         if (part) {
           graphParts.push(part);
@@ -141,7 +264,7 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
     for (const clip of audioCapable) {
       const asset = doc.assets.find((a) => a.id === clip.assetId);
       if (!asset?.hasAudio) continue;
-      args.push('-ss', clip.inPoint.toFixed(3), '-t', clip.duration.toFixed(3), '-i', asset.storedPath);
+      args.push('-ss', clip.inPoint.toFixed(3), '-t', (clip.duration * (clip.speed || 1)).toFixed(3), '-i', asset.storedPath);
       const part = audioChainFor(clip, `aa${inputIdx}`, inputIdx);
       if (part) {
         graphParts.push(part);
@@ -153,16 +276,16 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
     graphParts.push(
       `[a0]${audioLabels.slice(1).join('')}amix=inputs=${n}:duration=first:dropout_transition=0:weights=${'1 '.repeat(n).trim()},volume=${n.toFixed(2)}[amixraw]`,
     );
-    graphParts.push('[amixraw]atrim=0:' + total.toFixed(3) + '[aout]');
+    graphParts.push(`[amixraw]atrim=0:${outTotal.toFixed(3)}[aout]`);
   }
 
   // ---------- video graph ----------
+  let finalVideoLabel = 'base0';
   if (!isAudioOnly) {
-    args.push('-f', 'lavfi', '-t', total.toFixed(3), '-i', `color=black:s=${W}x${H}:d=${total.toFixed(3)}:r=${fps}`);
+    args.push('-f', 'lavfi', '-t', outTotal.toFixed(3), '-i', `color=black:s=${W}x${H}:d=${outTotal.toFixed(3)}:r=${fps}`);
     const baseIdx = inputIdx;
     inputIdx += 1;
-    let currentLabel = `[${baseIdx}:v]format=rgba[base0]`;
-    graphParts.push(currentLabel);
+    graphParts.push(`[${baseIdx}:v]format=rgba[base0]`);
     let current = 'base0';
 
     for (const clip of videoClips) {
@@ -172,32 +295,40 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
       if (asset.kind === 'image') {
         args.push('-loop', '1', '-framerate', String(fps), '-t', clip.duration.toFixed(3), '-i', asset.storedPath);
       } else {
-        args.push('-ss', clip.inPoint.toFixed(3), '-t', clip.duration.toFixed(3), '-i', asset.storedPath);
+        args.push('-ss', clip.inPoint.toFixed(3), '-t', (clip.duration * (clip.speed || 1)).toFixed(3), '-i', asset.storedPath);
       }
       const idx = inputIdx;
       inputIdx += 1;
 
-      const chain: string[] = [
-        `scale=${W}:${H}:force_original_aspect_ratio=decrease`,
-        `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2`,
-        'setsar=1',
-      ];
+      const chain: string[] = [fitChain(W, H), 'setsar=1'];
       const s = clip.transform.scale;
       if (Math.abs(s - 1) > 0.001) chain.push(`scale=trunc(iw*${s.toFixed(4)}/2)*2:trunc(ih*${s.toFixed(4)}/2)*2`);
       const rot = clip.transform.rotation;
       if (Math.abs(rot) > 0.01) {
         chain.push(`rotate=${rot.toFixed(3)}*PI/180:ow=hypot(iw\\,ih):oh=hypot(iw\\,ih):c=black@0`);
       }
+      chain.push(...buildVisualFilters(clip));
       chain.push('format=rgba');
       if (clip.fadeIn > 0) chain.push(`fade=t=in:st=0:d=${clip.fadeIn.toFixed(3)}`);
       if (clip.fadeOut > 0) chain.push(`fade=t=out:st=${Math.max(0, clip.duration - clip.fadeOut).toFixed(3)}:d=${clip.fadeOut.toFixed(3)}`);
       const op = Math.min(1, Math.max(0, clip.transform.opacity));
       if (op < 1) chain.push(`colorchannelmixer=aa=${op.toFixed(3)}`);
-      chain.push(`setpts=PTS-STARTPTS+${clip.start.toFixed(3)}/TB`);
+      const speed = clip.speed || 1;
+      if (Math.abs(speed - 1) > 0.0001) {
+        chain.push(`setpts=(PTS-STARTPTS)/${speed.toFixed(4)}+${clip.start.toFixed(3)}/TB`);
+      } else {
+        chain.push(`setpts=PTS-STARTPTS+${clip.start.toFixed(3)}/TB`);
+      }
 
       graphParts.push(`[${idx}:v]${chain.join(',')}[v${idx}]`);
-      const xExpr = `(main_w-overlay_w)/2+${clip.transform.x.toFixed(4)}*main_w`;
-      const yExpr = `(main_h-overlay_h)/2+${clip.transform.y.toFixed(4)}*main_h`;
+      const hasXKf = clip.keyframes?.some((k) => k.x !== undefined);
+      const hasYKf = clip.keyframes?.some((k) => k.y !== undefined);
+      const xExpr = hasXKf
+        ? `'${buildKeyframeExpr(clip.keyframes!, 'x', 1, clip.start) ?? '0'}*main_w'`
+        : `(main_w-overlay_w)/2+${clip.transform.x.toFixed(4)}*main_w`;
+      const yExpr = hasYKf
+        ? `'${buildKeyframeExpr(clip.keyframes!, 'y', 1, clip.start) ?? '0'}*main_h'`
+        : `(main_h-overlay_h)/2+${clip.transform.y.toFixed(4)}*main_h`;
       const end = clipEnd(clip);
       const outLabel = `ovl${idx}`;
       graphParts.push(
@@ -212,7 +343,7 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
       throw new RenderPlanError('No system font found for text rendering — set a font path in data/settings.json (fontPath)');
     }
     for (const clip of textClips) {
-      const style = clip.textStyle ?? { fontSize: 72, color: '#ffffff', backgroundColor: 'transparent', align: 'center', bold: false, fontFamily: 'sans' };
+      const style = clip.textStyle ?? { fontSize: 72, color: '#ffffff', backgroundColor: 'transparent', align: 'center' as const, bold: false, fontFamily: 'sans' };
       const tmpDir = await mkdtemp(path.join(tmpdir(), 'studio-text-'));
       const tf = path.join(tmpDir, `t${clip.id}.txt`);
       await writeFile(tf, clip.text ?? '', 'utf8');
@@ -234,12 +365,35 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
       current = `dt${clip.id}`;
     }
 
+    // brand watermark (topmost, optional)
+    const wm = doc.watermark;
+    if (wm) {
+      const wmAsset = doc.assets.find((a) => a.id === wm.assetId);
+      if (wmAsset && !wmAsset.missing && wmAsset.kind === 'image') {
+        args.push('-loop', '1', '-framerate', String(fps), '-t', outTotal.toFixed(3), '-i', wmAsset.storedPath);
+        const idx = inputIdx;
+        inputIdx += 1;
+        const targetW = Math.max(16, Math.round(W * Math.min(0.6, Math.max(0.05, wm.scale))));
+        const margin = Math.round(Math.min(W, H) * 0.03);
+        const posX = wm.position === 'tr' || wm.position === 'br' ? `main_w-overlay_w-${margin}` : String(margin);
+        const posY = wm.position === 'bl' || wm.position === 'br' ? `main_h-overlay_h-${margin}` : String(margin);
+        graphParts.push(
+          `[${idx}:v]scale=${targetW}:-2,format=rgba,colorchannelmixer=aa=${Math.min(1, Math.max(0, wm.opacity)).toFixed(2)}[wm${idx}]`,
+        );
+        const outLabel = `wmly${idx}`;
+        graphParts.push(`[${current}][wm${idx}]overlay=x=${posX}:y=${posY}:eof_action=pass[${outLabel}]`);
+        current = outLabel;
+      }
+    }
+
     // final scale to preset frame if different from composition
     if (W !== doc.width || H !== doc.height) {
-      graphParts.push(
-        `[${current}]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2[vfit]`,
-      );
+      graphParts.push(`[${current}]${fitChain(W, H)}[vfit]`);
       current = 'vfit';
+    }
+    if (options.still) {
+      graphParts.push(`[${current}]trim=start=${options.still.time.toFixed(3)},setpts=PTS-STARTPTS[still]`);
+      current = 'still';
     }
     if (isGif) {
       graphParts.push(`[${current}]fps=${fps},scale=${W}:-2:flags=lanczos,split[gs0][gs1]`);
@@ -252,31 +406,42 @@ export async function planRender(doc: ProjectDocument, preset: ExportPreset): Pr
 
   // ---------- encoding ----------
   const encodeArgs: string[] = [];
+  const encoder = options.still || isGif || isAudioOnly ? null : options.encoder ?? null;
   if (preset.container === 'mp4') {
-    if (preset.videoCodec === 'h264') encodeArgs.push('-c:v', 'libx264', '-preset', 'medium', '-crf', String(preset.crf ?? 18), '-pix_fmt', 'yuv420p');
-    else if (preset.videoCodec === 'h265') encodeArgs.push('-c:v', 'libx265', '-crf', String(preset.crf ?? 20), '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1');
-    if (preset.faststart) encodeArgs.push('-movflags', '+faststart');
-    encodeArgs.push('-c:a', 'aac', '-b:a', String(preset.audioBitrate ?? 192_000));
+    if (options.still) {
+      encodeArgs.push('-c:v', 'png');
+    } else if (encoder) {
+      encodeArgs.push('-c:v', encoder, '-b:v', '8M');
+    } else if (preset.videoCodec === 'h264') {
+      encodeArgs.push('-c:v', 'libx264', '-preset', 'medium', '-crf', String(preset.crf ?? 18), '-pix_fmt', 'yuv420p');
+    } else if (preset.videoCodec === 'h265') {
+      encodeArgs.push('-c:v', 'libx265', '-crf', String(preset.crf ?? 20), '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1');
+    }
+    if (preset.faststart && !options.still) encodeArgs.push('-movflags', '+faststart');
+    if (!options.still) encodeArgs.push('-c:a', 'aac', '-b:a', String(preset.audioBitrate ?? 192_000));
   } else if (preset.container === 'webm') {
-    encodeArgs.push('-c:v', 'libvpx-vp9', '-crf', String(preset.crf ?? 32), '-b:v', '0');
+    encodeArgs.push('-c:v', encoder ?? 'libvpx-vp9', ...(encoder ? ['-b:v', '8M'] : ['-crf', String(preset.crf ?? 32), '-b:v', '0']));
     encodeArgs.push('-c:a', 'libopus', '-b:a', String(preset.audioBitrate ?? 128_000));
   } else if (preset.container === 'mp3') {
     encodeArgs.push('-c:a', 'libmp3lame', '-b:a', String(preset.audioBitrate ?? 320_000), '-vn');
   } else if (preset.container === 'wav') {
     encodeArgs.push('-c:a', 'pcm_s16le', '-vn');
   } else if (preset.container === 'gif') {
-    // no audio; palette graph already applied
+    // palette graph already applied
   }
 
   const maps: string[] = [];
-  if (!isAudioOnly && !isGif) maps.push('-map', `[${finalVideoLabel}]`);
-  if (!isAudioOnly && isGif) maps.push('-map', '[gout]');
-  if (!isGif) maps.push('-map', '[aout]');
-  maps.push('-t', total.toFixed(3), '-r', String(fps));
+  if (!isAudioOnly) maps.push('-map', `[${finalVideoLabel}]`);
+  if (!isGif && !options.still) maps.push('-map', '[aout]');
+  if (options.still) {
+    maps.push('-frames:v', '1');
+  } else {
+    maps.push('-t', outTotal.toFixed(3), '-r', String(fps));
+  }
 
   args.push('-filter_complex', graphParts.join(';'), ...maps, ...encodeArgs);
 
-  return { args, totalDuration: total, textFiles };
+  return { args, totalDuration: outTotal, textFiles };
 }
 
 export interface ExportJob {
@@ -404,4 +569,24 @@ export class ExportRunner {
       }
     }
   }
+}
+
+// encoder availability (cached at first call)
+let cachedEncoders: string[] | null = null;
+export async function availableEncoders(): Promise<string[]> {
+  if (cachedEncoders) return cachedEncoders;
+  const res = await run(FFMPEG_PATH, ['-hide_banner', '-encoders'], 30_000);
+  const list: string[] = [];
+  for (const line of res.stdout.split('\n')) {
+    const m = line.match(/^ V..... (\S+)/) ?? line.match(/^ A..... (\S+)/);
+    if (m) list.push(m[1]);
+  }
+  cachedEncoders = list;
+  return list;
+}
+
+export async function resolveEncoder(requested?: string): Promise<string | undefined> {
+  if (!requested) return undefined;
+  const list = await availableEncoders();
+  return list.includes(requested) ? requested : undefined;
 }
